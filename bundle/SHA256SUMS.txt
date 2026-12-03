@@ -1,0 +1,2 @@
+6f1937b6ccb8d6597fb567f596441ab31f7bceff774a42e3620fb00895d0dce9  codex-suixing-0.1.17-windows-x64.zip
+0a24b74edf7a60bf5405bcfbda460adba72f14d2ef28d881186b9eb4e4340a27  codex-suixing-preview-18-0.1.17.apk
