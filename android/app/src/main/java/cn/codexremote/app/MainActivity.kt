@@ -28,6 +28,7 @@ import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -54,7 +55,8 @@ class MainActivity : ComponentActivity() {
     private val permission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted -> if (granted) beginMonitor() else repository.message.value = "通知权限未开启，后台事件可能无法提醒你" }
     private fun beginMonitor() { startForegroundService(Intent(this, MonitorService::class.java)) }
     override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState); route(intent)
+        super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) route(intent)
         setContent {
             val mode by repository.themeMode.collectAsState()
             AppTheme(mode, window) {
@@ -72,26 +74,33 @@ class MainActivity : ComponentActivity() {
     override fun onStop() { repository.foreground(false); super.onStop() }
 }
 
+private val threadKeySaver = Saver<ThreadKey?, ArrayList<String>>(
+    save = { key -> key?.let { arrayListOf(it.hostId, it.threadId) } },
+    restore = { ids -> if (ids.size == 2 && ids.all { it.isNotBlank() }) ThreadKey(ids[0], ids[1]) else null }
+)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun Console(repo: Repository, incoming: ThreadKey?, consumeIncoming: () -> Unit, scanned: String?, consumeScan: () -> Unit, scan: () -> Unit, monitor: () -> Unit) {
     val hosts by repo.states.collectAsState(); val background by repo.monitoring.collectAsState(); val message by repo.message.collectAsState()
     val histories by repo.histories.collectAsState()
-    var screen by rememberSaveable { mutableStateOf("home") }; var selected by remember { mutableStateOf<ThreadKey?>(null) }
+    var destination by rememberSaveable { mutableStateOf("home") }
+    var selected by rememberSaveable(stateSaver = threadKeySaver) { mutableStateOf<ThreadKey?>(null) }
+    val screen = if (destination == "thread" && selected?.let { it.hostId in hosts } != true) "home" else destination
     var createHost by rememberSaveable { mutableStateOf("") }
     var forkKey by remember { mutableStateOf<ThreadKey?>(null) }
     var sidebar by remember(selected) { mutableStateOf(false) }
     val parents = remember { mutableStateListOf<ThreadKey>() }
     fun back() {
         if (screen == "thread" && parents.isNotEmpty()) selected = parents.removeAt(parents.lastIndex)
-        else { parents.clear(); screen = "home"; selected = null }
+        else { parents.clear(); destination = "home"; selected = null }
     }
     var pairingText by remember { mutableStateOf("") }; var pairing by remember { mutableStateOf(false) }; val scope = rememberCoroutineScope()
     var manualPair by rememberSaveable { mutableStateOf(false) }
     val snackbar = remember { SnackbarHostState() }
     LaunchedEffect(message) { if (message.isNotEmpty()) { snackbar.showSnackbar(message); repo.message.value = "" } }
-    LaunchedEffect(incoming) { if (incoming != null && hosts.containsKey(incoming.hostId)) { selected = incoming; screen = "thread"; consumeIncoming() } }
-    LaunchedEffect(scanned) { if (scanned != null) { pairingText = scanned; manualPair = true; screen = "pair"; consumeScan() } }
+    LaunchedEffect(incoming) { if (incoming != null && hosts.containsKey(incoming.hostId)) { selected = incoming; destination = "thread"; consumeIncoming() } }
+    LaunchedEffect(scanned) { if (scanned != null) { pairingText = scanned; manualPair = true; destination = "pair"; consumeScan() } }
     BackHandler(screen != "home") { back() }
     Scaffold(snackbarHost = { SnackbarHost(snackbar) }, containerColor = appColors.surface, topBar = {
         TopAppBar(expandedHeight = 56.dp, title = {
@@ -105,35 +114,35 @@ private fun Console(repo: Repository, incoming: ThreadKey?, consumeIncoming: () 
                 if (screen == "thread" && selected != null) {
                     IconButton(onClick = { sidebar = true }) { Icon(Icons.Outlined.Folder, "项目文件与关联会话") }
                     IconButton(onClick = { forkKey = selected }) { Icon(Icons.AutoMirrored.Outlined.CallSplit, "Fork 当前会话") }
-                    IconButton(onClick = { createHost = selected?.hostId.orEmpty(); screen = "create" }) { Icon(Icons.Outlined.AddComment, "新建会话") }
+                    IconButton(onClick = { createHost = selected?.hostId.orEmpty(); destination = "create" }) { Icon(Icons.Outlined.AddComment, "新建会话") }
                 }
                 if (hosts.isNotEmpty() && screen in listOf("home", "thread", "hosts")) IconButton(onClick = { repo.refreshAll() }) { Icon(Icons.Outlined.Refresh, "刷新") }
-                if (screen != "hosts") IconButton(onClick = { screen = "hosts" }) { Icon(Icons.Outlined.Dns, "电脑管理") }
+                if (screen != "hosts") IconButton(onClick = { destination = "hosts" }) { Icon(Icons.Outlined.Dns, "电脑管理") }
             }, colors = TopAppBarDefaults.topAppBarColors(containerColor = appColors.surface))
     }) { padding ->
         Box(Modifier.fillMaxSize().padding(padding)) {
             when (if (screen == "home" && hosts.isEmpty()) "pair" else screen) {
                 "pair" -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     if (screen == "home") Text("连接电脑", style = MaterialTheme.typography.titleLarge)
-                    TailnetSettings(repo) { screen = "home" }
+                    TailnetSettings(repo) { destination = "home" }
                     HorizontalDivider()
                     OutlinedButton(onClick = scan, enabled = !pairing, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = RoundedCornerShape(8.dp)) { Icon(Icons.Outlined.QrCodeScanner, null); Spacer(Modifier.width(10.dp)); Text("扫描电脑配对码") }
                     TextButton(onClick = { manualPair = !manualPair }, enabled = !pairing) { Text(if (manualPair) "收起配对码" else "粘贴配对码"); Icon(if (manualPair) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore, null) }
                     if (manualPair) {
                         OutlinedTextField(value = pairingText, onValueChange = { pairingText = it }, label = { Text("配对码") }, maxLines = 3, modifier = Modifier.fillMaxWidth(), enabled = !pairing)
-                        Button(onClick = { scope.launch { pairing = true; try { val name = repo.pair(pairingText); pairingText = ""; manualPair = false; repo.message.value = "已连接 $name"; screen = "home" } catch (e: Exception) { repo.message.value = connectionMessage(e) } finally { pairing = false } } }, enabled = !pairing && pairingText.isNotBlank()) { Text(if (pairing) "等待电脑确认…" else "核对并配对") }
+                        Button(onClick = { scope.launch { pairing = true; try { val name = repo.pair(pairingText); pairingText = ""; manualPair = false; repo.message.value = "已连接 $name"; destination = "home" } catch (e: Exception) { repo.message.value = connectionMessage(e) } finally { pairing = false } } }, enabled = !pairing && pairingText.isNotBlank()) { Text(if (pairing) "等待电脑确认…" else "核对并配对") }
                     }
                 }
-                "hosts" -> HostsScreen(hosts.values.toList(), repo, background, monitor, { screen = "pair" })
-                "create" -> NewThreadScreen(hosts.values.filter { it.host.followed }, repo, createHost, { key -> selected = key; screen = "thread" }, { screen = "home" })
+                "hosts" -> HostsScreen(hosts.values.toList(), repo, background, monitor, { destination = "pair" })
+                "create" -> NewThreadScreen(hosts.values.filter { it.host.followed }, repo, createHost, { key -> selected = key; destination = "thread" }, { destination = "home" })
                 "thread" -> selected?.let { key -> ProjectFileScope(key, repo, hosts[key.hostId]?.instance.orEmpty(), sidebar, { sidebar = false }, { child ->
                     parents.add(key); selected = ThreadKey(key.hostId, child)
                 }) { ThreadScreen(key, repo, hosts[key.hostId]) } }
-                else -> HomeScreen(hosts.values.toList(), repo, { screen = "hosts" }, { id -> createHost = id; screen = "create" }, { key -> selected = key; screen = "thread" })
+                else -> HomeScreen(hosts.values.toList(), repo, { destination = "hosts" }, { id -> createHost = id; destination = "create" }, { key -> selected = key; destination = "thread" })
             }
         }
     }
-    forkKey?.let { key -> key(key) { ForkDialog(key, hosts[key.hostId], histories[key]?.optString("title").orEmpty(), repo, { child -> forkKey = null; selected = child; screen = "thread" }, { forkKey = null; screen = "home" }, { forkKey = null }) } }
+    forkKey?.let { key -> key(key) { ForkDialog(key, hosts[key.hostId], histories[key]?.optString("title").orEmpty(), repo, { child -> forkKey = null; selected = child; destination = "thread" }, { forkKey = null; destination = "home" }, { forkKey = null }) } }
 }
 
 @Composable
@@ -315,7 +324,9 @@ internal fun ThreadScreen(key: ThreadKey, repo: Repository, host: HostState?) {
     }
     DisposableEffect(key) { repo.watch(key); onDispose { repo.unwatch(key) } }
     val active = view?.optString("activeTurnId").orEmpty(); val live = view?.optBoolean("live", true) == true
-    val enabled = host?.online == true && host.compatible && view != null && live && !busy
+    val syncPending = view?.optBoolean(HISTORY_SYNC_PENDING) == true
+    val ready = host?.online == true && host.compatible && view != null && view.optString("instanceId") == host.instance && !syncPending && !busy
+    val enabled = ready && live
     val desktopTools = view?.optBoolean("desktopTools") == true
     val running = active.isNotEmpty() || desktopTools && host?.threads?.any {
         it.optString("id") == key.threadId && (it.optJSONObject("status")?.optString("type") ?: it.optString("status")) == "active"
@@ -325,10 +336,10 @@ internal fun ThreadScreen(key: ThreadKey, repo: Repository, host: HostState?) {
         active.isNotEmpty() -> "引导本轮"
         else -> "发送指令"
     }
-    val textOnlySend = desktopTools && view?.optBoolean("canSendText") == true && host?.online == true && host.compatible && !busy
+    val textOnlySend = desktopTools && view?.optBoolean("canSendText") == true && ready
     var nextModel by remember(key, host?.instance) { mutableStateOf<JSONObject?>(null) }
     var resend by remember(key) { mutableStateOf<String?>(null) }
-    val modelEnabled = enabled || desktopTools && host?.online == true && host.compatible && !busy
+    val modelEnabled = ready && (live || desktopTools)
     fun operate(type: String, fields: JSONObject = JSONObject(), success: () -> Unit = {}) {
         if (busy) return
         busy = true
@@ -348,12 +359,14 @@ internal fun ThreadScreen(key: ThreadKey, repo: Repository, host: HostState?) {
         }
     }
     Column(Modifier.fillMaxSize()) {
-        if (host?.online != true || view != null && !live && !textOnlySend) Column(Modifier.fillMaxWidth().background(appColors.tertiaryContainer).padding(horizontal = 12.dp, vertical = 5.dp)) {
-            if (host?.online == true && view != null && !live && !busy) {
+        if (host?.online != true || syncPending || view != null && !live && !textOnlySend) Column(Modifier.fillMaxWidth().background(appColors.tertiaryContainer).padding(horizontal = 12.dp, vertical = 5.dp)) {
+            if (view?.optBoolean(CACHED_TRANSCRIPT) == true) Text(if (host?.online == true) "上次同步的聊天 · 正在更新" else "上次同步的聊天 · 等待连接", fontSize = 12.sp)
+            else if (host?.online == true && syncPending) Text("正在同步会话…", fontSize = 12.sp)
+            else if (host?.online == true && view != null && !live && !busy) {
                 if (desktopTools) Text("当前会话暂不能接收文字，请刷新查看状态", fontSize = 12.sp)
                 else TextButton(onClick = { operate("activate") }, enabled = host.compatible) { Text("请求桌面接入会话") }
             }
-            if (host?.online != true) Text("电脑离线：仅保存草稿，不会排队发送", color = appColors.tertiary, fontSize = 11.sp)
+            if (host?.online != true && view?.optBoolean(CACHED_TRANSCRIPT) != true) Text("电脑离线：仅保存草稿，不会排队发送", color = appColors.tertiary, fontSize = 11.sp)
         }
         ConversationTimeline(key, view, Modifier.weight(1f), latestRequest, { turn -> repo.markRead(key, turn) }, images = { message ->
             val instance = view?.optString("instanceId").orEmpty()

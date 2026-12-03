@@ -1,7 +1,10 @@
 package cn.codexremote.app
 
+import android.os.SystemClock
 import androidx.test.platform.app.InstrumentationRegistry
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
@@ -18,7 +21,9 @@ class DeviceTest {
             override fun getSharedPreferences(name: String, mode: Int) =
                 target.getSharedPreferences("lifecycle-test-$name", mode)
         }
-        val repo = Repository(isolated)
+        val bridgeGrace = 600L
+        val tailnetGrace = 3_000L
+        val repo = Repository(isolated, bridgeGraceMillis = bridgeGrace, tailnetGraceMillis = tailnetGrace)
         val code = JSONArray(File(requireNotNull(file)).readText()).getJSONObject(0)
         val id = code.getString("hostId")
         try {
@@ -32,22 +37,54 @@ class DeviceTest {
             val cold = Repository(isolated)
             assertFalse(cold.states.value.getValue(id).online)
             assertEquals(rows.maxBy { it.optLong("updatedAt") }.getString("id"), cold.cachedIndex(id).threads.first().getString("id"))
+            suspend fun verifyConnected() {
+                withTimeout(45_000) { repo.states.first { it[id]?.online == true } }
+                assertTrue(repo.historyPage(id, instance, "").has("threads"))
+                assertFalse(repo.tailnet.idle)
+            }
+            suspend fun leaveUntilBridgeCloses(): Long {
+                val deadline = SystemClock.elapsedRealtime() + tailnetGrace
+                repo.foreground(false)
+                assertTrue(repo.states.value.getValue(id).online)
+                withTimeout(5_000) { repo.states.first { it[id]?.online == false } }
+                assertFalse(repo.tailnet.idle)
+                assertEquals("电脑未连接", runCatching { repo.historyPage(id, instance, "") }.exceptionOrNull()?.message)
+                return deadline
+            }
+            suspend fun verifyPastOriginalDeadline(deadline: Long) {
+                delay((deadline + 150 - SystemClock.elapsedRealtime()).coerceAtLeast(0))
+                assertTrue(repo.states.value.getValue(id).online)
+                verifyConnected()
+            }
+
             repo.foreground(false)
-            delay(1000)
+            assertTrue(repo.states.value.getValue(id).online)
             assertFalse(repo.tailnet.idle)
             repo.foreground(true)
-            repo.historyPage(id, instance, "")
-            repo.foreground(false)
-            withTimeout(40_000) { while (!repo.tailnet.idle) delay(150) }
-            assertFalse(repo.states.value.getValue(id).online)
-            assertTrue(runCatching { repo.historyPage(id, instance, "") }.isFailure)
+            verifyConnected()
+
+            val returning = leaveUntilBridgeCloses()
+            repo.foreground(true)
+            verifyConnected()
+            verifyPastOriginalDeadline(returning)
+
+            val monitored = leaveUntilBridgeCloses()
             repo.monitor(true)
-            withTimeout(45_000) {
-                while (runCatching { repo.historyPage(id, instance, "") }.isFailure) delay(200)
-            }
+            verifyConnected()
+            verifyPastOriginalDeadline(monitored)
+            repo.foreground(true)
+            repo.monitor(false)
+            verifyConnected()
+
+            leaveUntilBridgeCloses()
+            withTimeout(6_000) { while (!repo.tailnet.idle) delay(25) }
+            assertFalse(repo.states.value.getValue(id).online)
+            repo.monitor(true)
+            verifyConnected()
             repo.monitor(false)
             assertTrue(repo.tailnet.idle)
-        } finally { repo.remove(id); repo.monitor(false) }
+            assertFalse(repo.states.value.getValue(id).online)
+        } finally { repo.remove(id); repo.monitor(false); repo.scope.cancel() }
     }
     @Test fun launchAndNativeKeystore() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()

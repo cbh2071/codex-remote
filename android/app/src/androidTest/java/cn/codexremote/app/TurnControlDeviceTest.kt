@@ -27,6 +27,11 @@ class TurnControlDeviceTest {
             ui.onNodeWithText("停止", substring = false).assertDoesNotExist()
             ui.runOnIdle { showTurn("first", true) }
             ui.onNodeWithContentDescription("引导本轮").assertExists()
+            ui.runOnIdle { repo.histories.value = historiesToRevalidate(repo.histories.value, key.hostId, host.instance) }
+            ui.onNodeWithText("正在同步会话…").assertIsDisplayed()
+            ui.onNodeWithText("停止").assertIsNotEnabled()
+            ui.onNodeWithText("选择模型").assertIsNotEnabled()
+            ui.runOnIdle { showTurn("first", true) }
             ui.onNodeWithText("停止").performClick()
             ui.onNodeWithText("停止本轮").assertIsEnabled()
             ui.runOnIdle { showTurn("second", true) }

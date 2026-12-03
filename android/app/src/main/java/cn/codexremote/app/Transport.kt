@@ -46,23 +46,29 @@ data class PairCode(val host: Host, val secret: String) {
 class SecureStore(context: Context) {
     private val prefs = context.getSharedPreferences("private-hosts", Context.MODE_PRIVATE)
     private val key: SecretKey
-        get() {
+        @Synchronized get() {
             val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
             (store.getKey("codex-hosts-v1", null) as? SecretKey)?.let { return it }
             return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").apply {
                 init(KeyGenParameterSpec.Builder("codex-hosts-v1", KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT).setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).setRandomizedEncryptionRequired(true).build())
             }.generateKey()
         }
-    @Synchronized fun put(name: String, value: String) {
+    internal fun encrypt(value: ByteArray): ByteArray {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding"); cipher.init(Cipher.ENCRYPT_MODE, key)
-        val bytes = cipher.iv + cipher.doFinal(value.toByteArray(Charsets.UTF_8))
+        return cipher.iv + cipher.doFinal(value)
+    }
+    internal fun decrypt(bytes: ByteArray): ByteArray {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding"); cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, bytes.copyOfRange(0, 12)))
+        return cipher.doFinal(bytes, 12, bytes.size - 12)
+    }
+    @Synchronized fun put(name: String, value: String) {
+        val bytes = encrypt(value.toByteArray(Charsets.UTF_8))
         check(prefs.edit().putString(name, Base64.encodeToString(bytes, Base64.NO_WRAP)).commit()) { "无法安全保存数据" }
     }
     @Synchronized fun get(name: String, fallback: String): String {
         val encrypted = prefs.getString(name, null) ?: return fallback
         val bytes = Base64.decode(encrypted, Base64.NO_WRAP)
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding"); cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, bytes.copyOfRange(0, 12)))
-        return cipher.doFinal(bytes.copyOfRange(12, bytes.size)).toString(Charsets.UTF_8)
+        return decrypt(bytes).toString(Charsets.UTF_8)
     }
     @Synchronized fun remove(name: String) { prefs.edit().remove(name).apply() }
     fun hosts(): List<Host> = JSONArray(get("hosts", "[]")).objects().map(Host::from)

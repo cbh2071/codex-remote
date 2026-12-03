@@ -22,7 +22,11 @@ fun shouldNotify(previous: String?, current: String, previousRequests: String, c
 
 class RemoteApplication : Application() { lateinit var repository: Repository; override fun onCreate() { super.onCreate(); repository = Repository(this) } }
 
-class Repository(private val context: Context) {
+class Repository(
+    private val context: Context,
+    private val bridgeGraceMillis: Long = 30_000,
+    private val tailnetGraceMillis: Long = 5 * 60_000
+) {
     internal val tailnet = EmbeddedTailnet(context)
     private fun hostApi(host: Host) = HostApi(host, if (tailnet.enabled && connectionKind(host.url) == "Tailscale") tailnet.socketFactory(host.url) else null)
     internal suspend fun fetchAppUpdate(progress: (Float) -> Unit): String? {
@@ -34,12 +38,24 @@ class Repository(private val context: Context) {
             for ((id, state) in states.value) if (connectionKind(state.host.url) == "Tailscale") {
                 jobs.remove(id)?.cancel()
                 apis.remove(id)?.close()
+                states.update { all -> all[id]?.let { all + (id to it.copy(online = false, error = "等待连接")) } ?: all }
             }
             reconcile()
         }
     }
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val store = SecureStore(context).apply { remove("github-release-read-token") }
+    private val transcriptCache = TranscriptCache(context.cacheDir.resolve("transcripts-v1"), store::encrypt, store::decrypt)
+    private companion object {
+        val cacheWorker = java.util.concurrent.Executors.newSingleThreadExecutor()
+    }
+    private fun onCacheWorker(action: () -> Unit) {
+        cacheWorker.execute {
+            try { action() } catch (e: Exception) {
+                android.util.Log.w("TranscriptCache", "Local transcript cache unavailable (${e.javaClass.simpleName})")
+            }
+        }
+    }
     private val appearance = context.getSharedPreferences("appearance", Context.MODE_PRIVATE)
     internal val themeMode = MutableStateFlow(ThemeMode.entries.find { it.name == appearance.getString("theme", null) } ?: ThemeMode.SYSTEM)
     internal fun selectTheme(mode: ThemeMode) {
@@ -56,20 +72,24 @@ class Repository(private val context: Context) {
     private var readCompletions: Map<ThreadKey, String> = emptyMap()
     private val jobs = ConcurrentHashMap<String, Job>()
     private val apis = ConcurrentHashMap<String, HostApi>()
-    private val selected = ConcurrentHashMap.newKeySet<ThreadKey>()
+    private val retryWaiters = mutableMapOf<String, CompletableDeferred<Unit>>()
+    private val selected = ConcurrentHashMap<ThreadKey, Any>()
     private val signals = ConcurrentHashMap<ThreadKey, JSONObject>()
     private val operationGate = OperationGate()
     private fun ownsApi(id: String, api: HostApi) = apis[id] === api && states.value[id]?.host?.url == api.host.url
     internal val inForeground = MutableStateFlow(false)
     private var idleTimeout: Job? = null
+    private var keepBridgeDuringGrace = false
     private val indexes = ConcurrentHashMap<String, ProjectIndex>()
+    private val indexRefreshes = ProjectIndexRefreshes()
     private val cursors = ConcurrentHashMap<String, Pair<String, Long>>()
     internal fun cachedIndex(id: String) = indexes[id] ?: ProjectIndex()
-    internal fun saveIndex(host: HostState, index: ProjectIndex) {
+    internal fun beginIndexRefresh(id: String) = indexRefreshes.begin(id)
+    internal fun saveIndex(host: HostState, index: ProjectIndex, refresh: ProjectIndexRefreshes.Token = beginIndexRefresh(host.host.id)) {
         val snapshot = index.snapshot()
-        synchronized(indexes) {
-            val current = states.value[host.host.id] ?: return
-            if (current.host.fingerprint != host.host.fingerprint || current.instance != host.instance) return
+        indexRefreshes.writeIfCurrent(host.host.id, refresh) {
+            val current = states.value[host.host.id] ?: return@writeIfCurrent
+            if (current.host.fingerprint != host.host.fingerprint || current.instance != host.instance) return@writeIfCurrent
             if (indexes[host.host.id]?.snapshot() != snapshot) store.put("project-index-${host.host.id}", snapshot)
             indexes[host.host.id] = index
         }
@@ -92,9 +112,18 @@ class Repository(private val context: Context) {
         inForeground.value = value
         idleTimeout?.cancel()
         idleTimeout = null
+        keepBridgeDuringGrace = false
         if (!value && !monitoring.value) {
+            keepBridgeDuringGrace = true
             val timer = scope.launch(start = CoroutineStart.LAZY) {
-                delay(30_000)
+                delay(bridgeGraceMillis)
+                synchronized(this@Repository) {
+                    if (idleTimeout !== coroutineContext[Job]) return@launch
+                    keepBridgeDuringGrace = false
+                    reconcile()
+                }
+                // Keep an existing Tailscale node warm after unsubscribing from desktop events.
+                delay((tailnetGraceMillis - bridgeGraceMillis).coerceAtLeast(0))
                 synchronized(this@Repository) {
                     if (idleTimeout === coroutineContext[Job]) {
                         idleTimeout = null
@@ -106,20 +135,25 @@ class Repository(private val context: Context) {
             timer.start()
         }
         reconcile()
-        if (value) for (key in selected.filter { states.value[it.hostId]?.online == true }) scope.launch { load(key, fresh = true) }
+        if (value) {
+            retryWaiters.values.forEach { it.complete(Unit) }
+            for (key in selected.keys) revalidateWatch(key)
+        }
     }
     @Synchronized fun monitor(value: Boolean) {
+        if (monitoring.value == value) return
         monitoring.value = value
         idleTimeout?.cancel()
         idleTimeout = null
+        keepBridgeDuringGrace = false
         reconcile()
     }
     @Synchronized private fun reconcile() {
-        val idle = !inForeground.value && !monitoring.value && idleTimeout == null
-        tailnet.idle = idle
-        if (idle) scope.launch { tailnet.closeIfIdle() }
-        val wanted = states.value.values.filter { it.host.followed && !idle }.map { it.host.id }.toSet()
-        jobs.keys.filter { it !in wanted }.forEach { jobs.remove(it)?.cancel(); apis.remove(it)?.close(); states.update { old -> old[it]?.let { s -> old + (it to s.copy(online = false)) } ?: old } }
+        val active = inForeground.value || monitoring.value
+        tailnet.idle = !active && idleTimeout == null
+        if (tailnet.idle) scope.launch { tailnet.closeIfIdle() }
+        val wanted = states.value.values.filter { it.host.followed && (active || keepBridgeDuringGrace) }.map { it.host.id }.toSet()
+        jobs.keys.filter { it !in wanted }.forEach { jobs.remove(it)?.cancel(); apis.remove(it)?.close(); states.update { old -> old[it]?.let { s -> old + (it to s.copy(online = false, error = "等待连接")) } ?: old } }
         wanted.filter { jobs[it]?.isActive != true }.forEach { id -> jobs[id] = scope.launch { connect(id) } }
     }
     private fun save() = store.save(states.value.values.map { it.host })
@@ -128,9 +162,10 @@ class Repository(private val context: Context) {
     @Synchronized fun follow(id: String, value: Boolean) { states.update { old -> old + (id to old.getValue(id).copy(host = old.getValue(id).host.copy(followed = value))) }; if (!value) selectHome(homeSelection.value.without(id)); save(); reconcile() }
     @Synchronized fun remove(id: String) {
         jobs.remove(id)?.cancel(); apis.remove(id)?.close(); states.update { it - id }
-        synchronized(indexes) { indexes.remove(id); store.remove("project-index-$id") }
+        indexRefreshes.forget(id); indexes.remove(id); store.remove("project-index-$id")
+        onCacheWorker { transcriptCache.removeHost(id) }
         cursors.remove(id)
-        histories.update { all -> all.filterKeys { it.hostId != id } }; selected.removeAll { it.hostId == id }; signals.keys.removeAll { it.hostId == id }; selectHome(homeSelection.value.without(id)); unreadCompletions.update { all -> all.filterKeys { it.hostId != id } }; readCompletions = readCompletions.filterKeys { it.hostId != id }; store.put("read-completions", completionMarkersJson(readCompletions)); saveUnread(); store.put("pending-$id", "{}"); save()
+        histories.update { all -> all.filterKeys { it.hostId != id } }; selected.keys.removeAll { it.hostId == id }; signals.keys.removeAll { it.hostId == id }; selectHome(homeSelection.value.without(id)); unreadCompletions.update { all -> all.filterKeys { it.hostId != id } }; readCompletions = readCompletions.filterKeys { it.hostId != id }; store.put("read-completions", completionMarkersJson(readCompletions)); saveUnread(); store.put("pending-$id", "{}"); save()
     }
     @Synchronized private fun saveUnread() = store.put("unread-completions", completionMarkersJson(unreadCompletions.value))
     @Synchronized fun markRead(key: ThreadKey, turnId: String) {
@@ -212,40 +247,56 @@ class Repository(private val context: Context) {
         while (currentCoroutineContext().isActive && states.value.containsKey(id)) {
             val host = states.value.getValue(id).host
             val api = hostApi(host)
+            val retry = CompletableDeferred<Unit>()
             synchronized(this) {
                 if (jobs[id] !== owner) { api.close(); return }
                 apis.put(id, api)?.close()
             }
             try {
                 val status = api.request("/api/v1/status")
-                if (!ownsApi(id, api)) throw CancellationException("连接地址已更改")
-                require(status.getString("hostId") == id) { "电脑身份不匹配" }
-                val next = status.getString("instanceId")
+                val next = acceptStatus(id, api, status)?.instance ?: throw CancellationException("连接地址已更改")
                 if (next != instance) { instance = next; sequence = 0 }
-                if (states.value[id]?.instance != next) histories.update { all -> all.filterKeys { it.hostId != id } }
-                states.update { old -> old[id]?.let { old + (id to it.copy(online = status.optBoolean("desktopConnected"), compatible = status.optBoolean("compatible"), instance = instance, error = status.optString("error"))) } ?: old }
-                refresh(id, api, status); reconcilePending(id, api)
-                if (inForeground.value) for (key in selected.filter { it.hostId == id }) load(key, fresh = true)
+                requestSelected(id)
+                refresh(id, api, checkStatus = false); reconcilePending(id, api)
                 backoff = 1000; disconnectedAt = 0; warned = false
                 suspendCancellableCoroutine<Unit> { continuation ->
                     val socket = api.events(instance, sequence, object : WebSocketListener() {
-                        override fun onMessage(webSocket: WebSocket, text: String) {
-                            if (!ownsApi(id, api)) return
+                        override fun onMessage(webSocket: WebSocket, text: String) = synchronized(this@Repository) {
+                            if (!ownsApi(id, api)) return@synchronized
                             try {
-                                val event = JSONObject(text); val eventInstance = event.optString("instanceId")
+                                val source = historySources[id] ?: return@synchronized
+                                if (source.api !== api) return@synchronized
+                                val event = JSONObject(text); val eventInstance = event.getString("instanceId")
+                                require(eventInstance.isNotBlank())
+                                if (eventInstance != source.instance) {
+                                    // Reauthenticate through the regular retry loop when the bridge restarts.
+                                    historySources.remove(id)
+                                    histories.update { all -> all.filterKeys { it.hostId != id } }
+                                    states.update { old -> old[id]?.let { old + (id to HostState(it.host)) } ?: old }
+                                    cursors.remove(id)
+                                    instance = ""; sequence = 0
+                                    retry.complete(Unit)
+                                    webSocket.cancel()
+                                    return@synchronized
+                                }
                                 if (eventInstance != instance || event.optString("type") == "reset") {
                                     instance = eventInstance; sequence = event.optLong("sequence", 0)
-                                    states.update { old -> old[id]?.let { old + (id to it.copy(instance = instance)) } ?: old }
-                                    histories.update { all -> all.filterKeys { it.hostId != id } }
-                                    scope.launch { refresh(id, api); if (inForeground.value) for (key in selected.filter { it.hostId == id }) load(key) }
+                                    replaceHistorySource(id, api, instance)
+                                    requestSelected(id)
+                                    scope.launch { refresh(id, api) }
                                 } else {
                                     sequence = maxOf(sequence, event.optLong("sequence", 0))
                                     when (event.optString("type")) {
                                         "catalog" -> {
                                             val data = event.getJSONObject("data")
+                                            val wasOnline = states.value[id]?.online == true
                                             updateCatalog(id, data.optJSONArray("threads") ?: JSONArray())
-                                            if (inForeground.value && data.optBoolean("desktopTools")) for (key in selected.filter { it.hostId == id }) scope.launch { load(key, fresh = true) }
-                                            if (data.has("desktopConnected")) states.update { all -> all[id]?.let { all + (id to it.copy(online = data.optBoolean("desktopConnected"), compatible = data.optBoolean("compatible"), error = data.optString("error"))) } ?: all }
+                                            if (data.has("desktopConnected")) {
+                                                val online = data.optBoolean("desktopConnected")
+                                                if (online != wasOnline) replaceHistorySource(id, api, source.instance)
+                                                states.update { all -> all[id]?.let { all + (id to it.copy(online = online, compatible = data.optBoolean("compatible"), error = data.optString("error"))) } ?: all }
+                                            }
+                                            if (!wasOnline || data.optBoolean("desktopTools")) requestSelected(id)
                                         }
                                         "catalogInvalidated" -> scope.launch { refresh(id, api) }
                                         "threadUpdated" -> {
@@ -254,12 +305,13 @@ class Repository(private val context: Context) {
                                             if (taskStatus == "completed" && (previous?.optString("status") != "completed" || previous.optString("turnId") != data.optString("turnId"))) completed(key, data.optString("turnId"))
                                             states.update { all -> all[id]?.let { h -> all + (id to h.copy(threads = h.threads.map { t -> if (t.optString("id") == key.threadId) JSONObject(t.toString()).put("status", taskStatus).put("pendingCount", data.optInt("pendingCount")) else t })) } ?: all }
                                             if (monitoring.value && shouldNotify(previous?.optString("status"), taskStatus, previous?.optString("requestIds").orEmpty(), data.optString("requestIds"))) notify?.invoke(Notice(id, key.threadId, host.name, when(taskStatus) { "needsInput" -> "任务需要你处理"; "failed" -> "任务执行失败"; "interrupted" -> "任务已中断"; else -> "任务已完成" }))
-                                            if (inForeground.value && key in selected) scope.launch { load(key) }
+                                            if (inForeground.value && selected.containsKey(key)) requestRead(key)
                                         }
                                     }
                                 }
-                                synchronized(this@Repository) { if (ownsApi(id, api)) cursors[id] = instance to sequence }
+                                cursors[id] = instance to sequence
                             } catch (_: Exception) { webSocket.cancel() }
+                            Unit
                         }
                         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) { if (continuation.isActive) continuation.resume(Unit) }
                         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { if (continuation.isActive) continuation.resume(Unit) }
@@ -271,51 +323,140 @@ class Repository(private val context: Context) {
             } catch (cancel: CancellationException) { throw cancel }
             catch (e: Exception) {
                 if (disconnectedAt == 0L) disconnectedAt = System.currentTimeMillis()
-                if (!ownsApi(id, api)) throw CancellationException("连接地址已更改")
-                states.update { all -> all[id]?.let { all + (id to it.copy(online = false, error = connectionMessage(e, host.url))) } ?: all }
+                synchronized(this) {
+                    if (!ownsApi(id, api)) throw CancellationException("连接地址已更改")
+                    retryWaiters[id] = retry
+                    states.update { all -> all[id]?.let { all + (id to it.copy(online = false, error = connectionMessage(e, host.url))) } ?: all }
+                }
                 if (!warned && monitoring.value && System.currentTimeMillis() - disconnectedAt > 60000) { warned = true; notify?.invoke(Notice(id, "", host.name, "持续断连，请检查电脑和当前网络")) }
-            } finally { apis.remove(id, api); api.close() }
-            delay(backoff + kotlin.random.Random.nextLong(500)); backoff = (backoff * 2).coerceAtMost(30000)
+            } finally {
+                synchronized(this) {
+                    apis.remove(id, api)
+                    if (historySources[id]?.api === api) historySources.remove(id)
+                }
+                api.close()
+            }
+            try {
+                val wokeEarly = withTimeoutOrNull(backoff + kotlin.random.Random.nextLong(500)) { retry.await() } != null
+                backoff = if (wokeEarly) 1000 else (backoff * 2).coerceAtMost(30_000)
+            } finally {
+                synchronized(this) { retryWaiters.remove(id, retry) }
+            }
         }
     }
     private fun updateCatalog(id: String, threads: JSONArray) { states.update { all -> all[id]?.let { all + (id to it.copy(threads = threads.objects(), catalogLoaded = true, catalogError = null)) } ?: all } }
-    private suspend fun refresh(id: String, api: HostApi, knownStatus: JSONObject? = null) {
+    private class HistorySource(val api: HostApi, val instance: String)
+    private val historySources = ConcurrentHashMap<String, HistorySource>()
+
+    private fun replaceHistorySource(id: String, api: HostApi, instance: String): HistorySource {
+        val next = HistorySource(api, instance)
+        historySources[id] = next
+        histories.update { historiesToRevalidate(it, id, instance) }
+        return next
+    }
+
+    @Synchronized
+    private fun acceptStatus(id: String, api: HostApi, status: JSONObject): HistorySource? {
+        if (!ownsApi(id, api)) return null
+        require(status.getString("hostId") == id) { "电脑身份不匹配" }
+        val instance = status.getString("instanceId")
+        require(instance.isNotBlank()) { "电脑实例无效" }
+        val previous = historySources[id]
+        val online = status.optBoolean("desktopConnected")
+        val source = if (previous?.api === api && previous.instance == instance && states.value[id]?.online == online) previous
+            else replaceHistorySource(id, api, instance)
+        states.update { all -> all[id]?.let {
+            val base = if (it.instance == instance) it else HostState(it.host)
+            all + (id to base.copy(online = online, compatible = status.optBoolean("compatible"), instance = instance, error = status.optString("error")))
+        } ?: all }
+        return source
+    }
+
+    private suspend fun refresh(id: String, api: HostApi, checkStatus: Boolean = true) {
+        var source = historySources[id] ?: return
+        if (source.api !== api || !ownsApi(id, api)) return
         try {
-            val status = knownStatus ?: api.request("/api/v1/status"); require(status.getString("hostId") == id)
-            if (!ownsApi(id, api)) return
-            states.update { all -> all[id]?.let { all + (id to it.copy(online = status.optBoolean("desktopConnected"), compatible = status.optBoolean("compatible"), instance = status.getString("instanceId"), error = status.optString("error"))) } ?: all }
-            val result = api.request("/api/v1/threads"); require(result.getString("hostId") == id); if (ownsApi(id, api)) updateCatalog(id, result.getJSONArray("threads"))
+            if (checkStatus) {
+                val status = api.request("/api/v1/status")
+                synchronized(this) {
+                    if (historySources[id] !== source) return
+                    val wasOnline = states.value[id]?.online == true
+                    val updated = acceptStatus(id, api, status) ?: return
+                    if (updated !== source || !wasOnline) requestSelected(id)
+                    source = updated
+                }
+            }
+            val result = api.request("/api/v1/threads")
+            require(result.getString("hostId") == id)
+            synchronized(this) {
+                if (ownsApi(id, api) && historySources[id] === source && result.optString("instanceId") == source.instance)
+                    updateCatalog(id, result.getJSONArray("threads"))
+            }
         }
         catch (e: Exception) {
             if (e is CancellationException) throw e
-            if (!ownsApi(id, api)) return
             val detail = e.message ?: "读取失败"
-            states.update { all -> all[id]?.let { all + (id to it.copy(catalogError = detail)) } ?: all }
+            synchronized(this) {
+                if (ownsApi(id, api) && historySources[id] === source)
+                    states.update { all -> all[id]?.let { all + (id to it.copy(catalogError = detail)) } ?: all }
+            }
         }
     }
     val catalogRefresh = MutableStateFlow(0)
-    fun refreshAll() {
+    @Synchronized fun refreshAll() {
         catalogRefresh.update { it + 1 }
-        for (key in selected) scope.launch { load(key, fresh = true) }
-        for ((id, api) in apis) scope.launch { refresh(id, api) }
+        retryWaiters.values.forEach { it.complete(Unit) }
+        for ((id, api) in apis) if (id !in retryWaiters) {
+            requestSelected(id)
+            scope.launch { refresh(id, api) }
+        }
     }
-    fun watch(key: ThreadKey) { selected.add(key); scope.launch { load(key, fresh = true) } }
-    fun unwatch(key: ThreadKey) { selected.remove(key) }
-    private val historyLocks = Array(32) { kotlinx.coroutines.sync.Mutex() }
-    private suspend fun load(key: ThreadKey, fresh: Boolean = false) {
-        val lock = historyLocks[Math.floorMod(key.hashCode(), historyLocks.size)]
-        if (!fresh && !lock.tryLock()) {
-            // A final desktop event may arrive while an earlier snapshot is being read.
-            if (!pendingReads.add(key)) return
-            try { lock.lock() } finally { pendingReads.remove(key) }
-        } else if (fresh) lock.lock()
-        try { readView(key, fresh) } finally { lock.unlock() }
+    @Synchronized fun watch(key: ThreadKey) = revalidateWatch(key)
+    @Synchronized fun unwatch(key: ThreadKey) { selected.remove(key) }
+
+    private fun revalidateWatch(key: ThreadKey) {
+        val host = states.value[key.hostId] ?: return
+        val watch = Any()
+        selected[key] = watch
+        if (histories.value[key] == null) onCacheWorker {
+            val cached = transcriptCache.read(host.host, key) ?: return@onCacheWorker
+            synchronized(this) {
+                val current = states.value[key.hostId] ?: return@synchronized
+                if (selected[key] === watch && current.host.fingerprint == host.host.fingerprint &&
+                    (current.instance.isEmpty() || current.instance == cached.optString("instanceId")))
+                    histories.update { if (key in it) it else it + (key to cached) }
+            }
+        }
+        histories.update { all -> all[key]?.let { all + (key to it.pendingHistory()) } ?: all }
+        if (host.online) requestRead(key, fresh = true)
     }
-    private val pendingReads = ConcurrentHashMap.newKeySet<ThreadKey>()
+    private val historyReads = HistoryReads(scope, ::readView)
+    private fun requestRead(key: ThreadKey, fresh: Boolean = false) = historyReads.request(key, fresh)
+    private suspend fun load(key: ThreadKey, fresh: Boolean = false) = historyReads.awaitRead(key, fresh)
+
+    private fun requestSelected(id: String) {
+        if (inForeground.value && states.value[id]?.online == true)
+            for (key in selected.keys) if (key.hostId == id) requestRead(key, fresh = true)
+    }
+
     private fun readView(key: ThreadKey, fresh: Boolean) {
-        val api = apis[key.hostId] ?: return
-        try { val view = api.request("/api/v1/threads/${key.threadId}" + if (fresh) "?fresh=true" else ""); if (ownsApi(key.hostId, api) && view.optString("instanceId") == states.value[key.hostId]?.instance) histories.update { it + (key to view) } }
-        catch (e: Exception) { if (e is CancellationException) throw e; if (ownsApi(key.hostId, api) && inForeground.value) message.value = e.message ?: "读取失败" }
+        val source = historySources[key.hostId] ?: return
+        val watch = selected[key]
+        if (!ownsApi(key.hostId, source.api) || states.value[key.hostId]?.online != true) return
+        try {
+            val view = source.api.request("/api/v1/threads/${key.threadId}" + if (fresh) "?fresh=true" else "")
+            synchronized(this) {
+                if (ownsApi(key.hostId, source.api) && historySources[key.hostId] === source && selected[key] === watch &&
+                    view.optString("instanceId") == source.instance && view.optString("threadId") == key.threadId) {
+                    histories.update { it + (key to view) }
+                    if (watch != null && view.optJSONArray("messages") != null)
+                        onCacheWorker { transcriptCache.save(source.api.host, key, view) }
+                }
+            }
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            if (ownsApi(key.hostId, source.api) && historySources[key.hostId] === source && selected[key] === watch && inForeground.value) message.value = e.message ?: "读取失败"
+        }
     }
     suspend fun historyPage(id: String, instance: String, cursor: String): JSONObject = withContext(Dispatchers.IO) {
         val api = apis[id] ?: error("电脑未连接")
@@ -328,7 +469,10 @@ class Repository(private val context: Context) {
       operationGate.run(key.hostId) {
         val host = states.value[key.hostId] ?: error("电脑已移除")
         require(host.online && host.compatible) { "电脑离线或原生协议尚未就绪；只保存草稿，不排队执行" }
+        val source = historySources[key.hostId]
+        require(source != null && source.instance == host.instance && ownsApi(key.hostId, source.api)) { "正在同步会话，请稍后重试" }
         val history = histories.value[key] ?: error("请先刷新会话状态")
+        require(!history.optBoolean(HISTORY_SYNC_PENDING)) { "正在同步会话，请稍后重试" }
         require(history.optString("instanceId") == host.instance) { "实例已经改变，请刷新" }
         require(expectedInstance == null || expectedInstance == host.instance) { "电脑连接已变化，请重新确认" }
         require(expectedDesktopTools == null || expectedDesktopTools == history.optBoolean("desktopTools")) { "会话控制方式已变化，请重新确认" }
@@ -339,7 +483,7 @@ class Repository(private val context: Context) {
         require(type !in setOf("steer", "interrupt") || turn.isNotEmpty() && history.optBoolean("live", true)) { "当前连接无法实时控制这一轮" }
         val body = JSONObject(fields.toString()).put("hostId", key.hostId).put("instanceId", host.instance).put("threadId", key.threadId).put("turnId", turn).put("operationId", UUID.randomUUID().toString()).put("type", type)
         if (type in setOf("send", "steer") && history.optBoolean("desktopTools")) body.put("latestTurnId", history.optString("latestTurnId"))
-        val api = apis[key.hostId] ?: error("电脑未连接")
+        val api = source.api
         val pendingName = "pending-${key.hostId}"; val old = JSONObject(store.get(pendingName, "{}"))
         require(old.length() == 0) { "上次发送结果未确认。请先刷新并核对会话，不会重复发送" }
         val draftImages = fields.optJSONArray("draftImageIds")?.let { array -> (0 until array.length()).map { array.getString(it) } }.orEmpty()
@@ -352,9 +496,9 @@ class Repository(private val context: Context) {
                 val id = imageUploadId(key, host.instance, image)
                 api.uploadImage(imageApiPath(key, host.instance, id), imageDrafts.bytes(key, image)); uploaded.put(id)
             }
-            require(ownsApi(key.hostId, api) && states.value[key.hostId]?.instance == host.instance) { "连接或电脑实例已变化，图片已保留，请刷新后重新确认" }
             body.put("imageIds", uploaded)
         }
+        require(ownsApi(key.hostId, api) && historySources[key.hostId] === source) { "连接或电脑实例已变化，请刷新后重新确认" }
         store.put(pendingName, body.toString())
         try {
             val result = api.request("/api/v1/operations", body)
