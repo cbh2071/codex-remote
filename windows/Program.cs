@@ -15,6 +15,7 @@ static class Program
     static void Main(string[] args)
     {
         var data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CodexRemote");
+        bool silent = args.Contains("--tray");
         if (args.Contains("--enable-tailnet-pairing")) {
             var vault = new Vault(data);
             try { new Pairing(vault, Identity.Load(vault)).SetOwner(TailnetEnrollment.CurrentOwner().GetAwaiter().GetResult()); }
@@ -26,12 +27,12 @@ static class Program
         if (args.Contains("--phone-test")) { PhoneTest(args.Last(a => a.EndsWith(".json"))).GetAwaiter().GetResult(); return; }
         if (args.Contains("--smoke"))
         {
-            var result = Smoke().GetAwaiter().GetResult();
+            var result = Smoke(args.FirstOrDefault(a => Guid.TryParse(a, out _))).GetAwaiter().GetResult();
             var path = args.LastOrDefault(a => a.EndsWith(".json")) ?? Path.Combine(Path.GetTempPath(), "codex-remote-smoke.json");
             File.WriteAllText(path, result.ToJsonString(new() { WriteIndented = true })); return;
         }
         using var mutex = new Mutex(true, @"Local\CodexRemote-" + Environment.UserName, out var first);
-        if (!first) { MessageBox.Show("桥接程序已在托盘运行，请双击托盘图标。", "Codex 远程控制"); return; }
+        if (!first) { if (!silent) MessageBox.Show("桥接程序已在托盘运行，请双击托盘图标。", "Codex 远程控制"); return; }
         ApplicationConfiguration.Initialize();
         try
         {
@@ -43,10 +44,16 @@ static class Program
             var server = Task.Run(() => ListenNetworks(identity, pairing, events, desktop, vault, window, cancel.Token));
             _ = Task.Run(() => desktop.Monitor(cancel.Token));
             _ = server.ContinueWith(t => { if (t.IsFaulted) window.SetError("服务无法启动（端口或防火墙）：" + t.Exception?.GetBaseException().Message); });
-            Application.Run(window);
+            if (silent) {
+                window.FormClosed += (_, _) => Application.ExitThread();
+                Application.Run();
+            } else Application.Run(window);
             cancel.Cancel(); desktop.DisposeAsync().AsTask().GetAwaiter().GetResult();
         }
-        catch (Exception e) { MessageBox.Show(e.Message, "启动失败", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+        catch (Exception e) {
+            if (!silent) MessageBox.Show(e.Message, "启动失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            Environment.ExitCode = 1;
+        }
     }
     public static bool Tailnet(IPAddress? address) => PrivateNetwork.IsTailscale(address);
     static async Task ListenNetworks(Identity identity, Pairing pairing, EventHub events, Desktop desktop, Vault vault, MainWindow window, CancellationToken cancellation)
@@ -210,7 +217,7 @@ static class Program
         });
         await app.RunAsync(cancellation);
     }
-    static async Task<JsonNode> Smoke()
+    static async Task<JsonNode> Smoke(string? threadId = null)
     {
         var hub = new EventHub(); await using var desktop = new Desktop(hub); var stopwatch = Stopwatch.StartNew();
         try
@@ -221,10 +228,12 @@ static class Program
             {
                 var projects = await desktop.Projects();
                 var page = await desktop.HistoryPage(null);
-                var view = active == null ? null : await desktop.History(active.S("id"), true);
+                var target = threadId ?? active?.S("id");
+                var view = target == null ? null : await desktop.History(target, true);
                 return J.Node(new { success = active == null || view?["desktopTools"]?.GetValue<bool>() == true,
                     desktop.Compatible, desktop.Version, compatibilityMode = desktop.Mode, threadCount = catalog.Count,
                     projectCount = projects.Count, historyPageCount = page.Array("threads").Count, messageCount = view.Array("messages").Count,
+                    forwardedInputs = view.Array("messages").Count(m => m.S("delivery") == "desktop-tool" && m.S("kind") == "userMessage"),
                     desktop.LiveRouter, elapsedMs = stopwatch.ElapsedMilliseconds, commandsSent = 0 });
             }
             var state = active == null ? null : await desktop.Snapshot(active.S("id"), true);
@@ -260,12 +269,14 @@ sealed class MainWindow : Form
     readonly ListBox devices = new() { Height = 90, Dock = DockStyle.Top, DisplayMember = "Name" };
     readonly NotifyIcon tray;
     readonly System.Windows.Forms.Timer timer = new() { Interval = 1000 };
-    string code = "", failure = "", preferredAddress = ""; DateTimeOffset expires;
+    string code = "", failure = ""; DateTimeOffset expires;
+    NetworkPreference preference;
     bool exiting;
     string Endpoint => (networks.SelectedItem as NetworkEndpoint)?.Url ?? "";
     public MainWindow(Identity identity, Pairing pairing, Desktop desktop, Vault vault)
     {
         this.identity = identity; this.pairing = pairing; this.desktop = desktop; this.vault = vault;
+        preference = vault.Read<NetworkPreference>("preferred-network") ?? new(true, "");
         Text = "Codex 远程控制 · 电脑桥接"; Width = 620; Height = 900; MinimumSize = new Size(530, 800); Font = new Font("Microsoft YaHei UI", 10); BackColor = Color.FromArgb(243, 246, 242);
         var root = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, Padding = new Padding(22), AutoScroll = true };
         Controls.Add(root);
@@ -283,7 +294,13 @@ sealed class MainWindow : Form
         };
         root.Controls.Add(allow);
         root.Controls.Add(new Label { Text = "需要扫码配对时，选择手机可达的网络", AutoSize = true });
-        root.Controls.Add(networks); networks.SelectedIndexChanged += (_, _) => { if (Endpoint.Length > 0) preferredAddress = Endpoint; RefreshPair(); };
+        root.Controls.Add(networks); networks.SelectionChangeCommitted += (_, _) => {
+            if (networks.SelectedItem is not NetworkEndpoint selected) return;
+            preference = new(selected.Tailscale, selected.Url);
+            try { vault.Write("preferred-network", preference); }
+            catch (Exception e) { MessageBox.Show(this, e.Message, "无法保存网络选择"); }
+            RefreshPair();
+        };
         root.Controls.Add(qr);
         var buttons = new FlowLayoutPanel { Width = 550, Height = 46 };
         var refresh = new Button { Text = "刷新配对码", AutoSize = true }; refresh.Click += (_, _) => RefreshPair(); buttons.Controls.Add(refresh);
@@ -295,7 +312,15 @@ sealed class MainWindow : Form
         var revoke = new Button { Text = "撤销选中设备", AutoSize = true }; revoke.Click += (_, _) => { if (devices.SelectedItem is Device device && MessageBox.Show(this, "撤销「" + device.Name + "」的手机权限？", "确认", MessageBoxButtons.YesNo) == DialogResult.Yes) pairing.Revoke(device.Id); }; root.Controls.Add(revoke);
         root.Controls.Add(new Label { Text = "同账号的个人设备可从手机选择这台电脑。关闭窗口后桥接在托盘运行。", Width = 550, Height = 60 });
         tray = new NotifyIcon { Icon = SystemIcons.Application, Text = "Codex 远程控制", Visible = true };
-        var menu = new ContextMenuStrip(); menu.Items.Add("显示配对窗口", null, (_, _) => ShowWindow()); menu.Items.Add("退出桥接", null, (_, _) => { exiting = true; Close(); }); tray.ContextMenuStrip = menu; tray.DoubleClick += (_, _) => ShowWindow();
+        var menu = new ContextMenuStrip(); menu.Items.Add("显示配对窗口", null, (_, _) => ShowWindow());
+        var startup = new ToolStripMenuItem("登录 Windows 后静默启动");
+        menu.Opening += (_, _) => startup.Checked = BridgeStartup.Enabled;
+        startup.Click += (_, _) => {
+            try { BridgeStartup.SetEnabled(!BridgeStartup.Enabled); }
+            catch (Exception e) { MessageBox.Show(e.Message, "无法更改登录启动项"); }
+        };
+        menu.Items.Add(startup);
+        menu.Items.Add("退出桥接", null, (_, _) => { exiting = true; Close(); }); tray.ContextMenuStrip = menu; tray.DoubleClick += (_, _) => ShowWindow();
         Shown += (_, _) => { RefreshPair(); RefreshDevices(); }; FormClosing += (_, e) => { if (!exiting && e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); } };
         pairing.Changed += () => { if (IsHandleCreated) BeginInvoke(RefreshDevices); };
         timer.Tick += (_, _) => { address.Text = Endpoint.Length == 0 ? "尚无可用私网地址：连接 Wi-Fi／网线或 Tailscale 后会自动检测。" : Endpoint + " · 配对码剩余 " + Math.Max(0, (int)(expires - DateTimeOffset.UtcNow).TotalSeconds) + " 秒"; status.Text = failure.Length > 0 ? failure : desktop.Connected ? (desktop.Compatible ? "已接入原 Codex 桌面实例 · " + desktop.CompatibilityNote + "\n" : "桌面已连接，正在检查原生协议\n") + desktop.LastError : desktop.LastError; if (DateTimeOffset.UtcNow >= expires && qr.Image != null) { qr.Image.Dispose(); qr.Image = null; code = ""; } }; timer.Start();
@@ -306,9 +331,8 @@ sealed class MainWindow : Form
     {
         if (!IsHandleCreated) return;
         BeginInvoke(() => {
-            var previous = Endpoint.Length > 0 ? Endpoint : preferredAddress; networks.Items.Clear(); networks.Items.AddRange(endpoints);
-            var index = Array.FindIndex(endpoints, e => e.Url == previous);
-            networks.SelectedIndex = index >= 0 ? index : endpoints.Length > 0 ? 0 : -1;
+            networks.Items.Clear(); networks.Items.AddRange(endpoints);
+            networks.SelectedIndex = preference.Select(endpoints);
             failure = ""; RefreshPair();
         });
     }

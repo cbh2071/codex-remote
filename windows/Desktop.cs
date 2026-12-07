@@ -5,6 +5,7 @@ using System.IO.Pipes;
 using System.Management;
 using System.Security.Cryptography;
 using System.Text.Json.Nodes;
+using Microsoft.Extensions.Caching.Memory;
 
 namespace CodexRemote;
 
@@ -108,6 +109,32 @@ static class StateView
         return state.Array("turns").OfType<JsonNode>();
     }
     public static string ActiveTurn(JsonNode state) => Turns(state).LastOrDefault(t => t.S("status") == "inProgress")?.S("turnId") ?? "";
+    internal static bool ForwardedInput(JsonNode item, out string source, out string text, out bool truncated)
+    {
+        source = ""; text = ""; truncated = false;
+        if (item.S("type") != "functionCallOutput" || item.S("namespace") != "codex_app" ||
+            item.S("name") != "send_message_to_thread") return false;
+        var output = item["output"];
+        var envelope = (output is JsonObject ? output.S("text") : output?.ToString() ?? "").Trim();
+        truncated = output is JsonObject && output["truncated"]?.GetValue<bool>() == true;
+        const string root = "<codex_delegation>", sourceTag = "<source_thread_id>", sourceEnd = "</source_thread_id>", inputTag = "<input>";
+        if (!envelope.StartsWith(root, StringComparison.Ordinal)) return false;
+        var body = envelope.AsSpan(root.Length).TrimStart();
+        if (!body.StartsWith(sourceTag, StringComparison.Ordinal)) return false;
+        body = body[sourceTag.Length..];
+        int end = body.IndexOf(sourceEnd, StringComparison.Ordinal);
+        if (end < 0 || !Guid.TryParse(body[..end], out var origin)) return false;
+        source = origin.ToString();
+        body = body[(end + sourceEnd.Length)..].TrimStart();
+        if (!body.StartsWith(inputTag, StringComparison.Ordinal)) return false;
+        body = body[inputTag.Length..];
+        const string close = "</codex_delegation>", inputEnd = "</input>";
+        if (body.EndsWith(close, StringComparison.Ordinal) && body[..^close.Length].TrimEnd().EndsWith(inputEnd, StringComparison.Ordinal))
+            body = body[..^close.Length].TrimEnd()[..^inputEnd.Length];
+        else if (!truncated) return false;
+        text = body.ToString();
+        return text.Length > 0;
+    }
     static string UserText(JsonNode? item) => item.S("text", string.Join("\n", item.Array("content").Where(c => c.S("type") == "text").Select(c => c.S("text"))));
     static JsonNode? InitialUserEcho(JsonNode turn, string input)
     {
@@ -140,6 +167,13 @@ static class StateView
             {
                 if (ReferenceEquals(item, initialEcho)) continue;
                 string type = item.S("type");
+                if (ForwardedInput(item, out var source, out var forwarded, out var shortened))
+                {
+                    bool sameThread = source.Equals(state.S("id"), StringComparison.OrdinalIgnoreCase);
+                    all.Add(J.Node(new { id = item.S("id"), turnId = turn.S("turnId"), kind = sameThread ? "userMessage" : "history", delivery = "desktop-tool",
+                        text = (sameThread ? "" : "来自其他聊天：\n") + Bounded(forwarded), truncated = shortened || forwarded.Length > 20000 }));
+                    continue;
+                }
                 if (type == "reasoning")
                 {
                     var summary = item.Array("summary").Select(n => n is JsonValue ? n!.ToString() : n.S("text")).LastOrDefault(s => !string.IsNullOrWhiteSpace(s));
@@ -228,6 +262,7 @@ sealed class Desktop(EventHub events, Vault? vault = null) : IAsyncDisposable
         return result;
     }
     readonly object sync = new();
+    readonly MemoryCache earlierInputs = new(new MemoryCacheOptions { SizeLimit = 2_000_000 });
     PipePeer? ipc;
     readonly Dictionary<string, (JsonNode State, long Revision)> states = [];
     readonly ConcurrentDictionary<string, string> owners = new();
@@ -266,6 +301,7 @@ sealed class Desktop(EventHub events, Vault? vault = null) : IAsyncDisposable
             Compatible = false;
             if (ipc != null) { ipc.Received -= OnMessage; await ipc.DisposeAsync(); ipc = null; }
             lock (sync) { states.Clear(); catalog = []; }
+            earlierInputs.Clear();
             owners.Clear(); dirty.Clear(); caller = ""; toolEndpoint = "";
             if (wasConnected) events.Reset();
             if (originalBackend.Length == 0) throw new ApiError(503, "请只运行一个 Codex 桌面后端；不会连接替代后端");
@@ -458,10 +494,45 @@ sealed class Desktop(EventHub events, Vault? vault = null) : IAsyncDisposable
     {
         foreach (var (turns, outputs, chars) in new[] { (10, true, 20000), (5, true, 2000), (3, false, 1200), (1, false, 600) })
         {
-            try { return await AppTool("read_thread", new { threadId = id, hostId = "local", turnLimit = turns, includeOutputs = outputs, maxOutputCharsPerItem = chars }, id); }
+            try {
+                var history = await AppTool("read_thread", new { threadId = id, hostId = "local", turnLimit = turns, includeOutputs = outputs, maxOutputCharsPerItem = chars }, id);
+                await RestoreEarlierInputs(id, history);
+                return history;
+            }
             catch (ApiError e) when (turns > 1 && e.Message.Contains("size limit", StringComparison.OrdinalIgnoreCase)) { }
         }
         throw new ApiError(413, "单轮会话超过桌面的读取上限");
+    }
+    async Task RestoreEarlierInputs(string id, JsonNode history)
+    {
+        // read_thread returns the tail of each turn. Tool-heavy turns can hide the prompt on earlier item pages.
+        int remaining = 12;
+        foreach (var turn in history.Array("turns").OfType<JsonObject>())
+        {
+            if (turn["items"] is not JsonArray items) continue;
+            var cursor = turn.S("nextItemCursor");
+            var visited = new HashSet<string>();
+            var seen = items.Select(i => i.S("id")).Where(key => key.Length > 0).ToHashSet();
+            while (cursor.Length > 0 && remaining > 0 && visited.Add(cursor))
+            {
+                remaining--;
+                var cacheKey = (events.InstanceId, id, turn.S("id"), cursor);
+                if (!earlierInputs.TryGetValue(cacheKey, out JsonNode? page) || page == null)
+                {
+                    JsonNode raw;
+                    try { raw = await AppTool("read_thread", new { threadId = id, hostId = "local", itemCursor = cursor, itemLimit = 100, includeOutputs = true, maxOutputCharsPerItem = 20000 }, id); }
+                    catch (ApiError) { break; }
+                    if (raw.S("threadId") != id || raw.S("turnId") != turn.S("id")) break;
+                    var inputs = raw.Array("items").OfType<JsonObject>().Where(i => i.S("type") is "userMessage" or "steeringUserMessage" || StateView.ForwardedInput(i, out _, out _, out _));
+                    page = new JsonObject { ["items"] = new JsonArray(inputs.Select(i => i.Copy()).ToArray()), ["nextItemCursor"] = raw.S("nextItemCursor") };
+                    earlierInputs.Set(cacheKey, page, new MemoryCacheEntryOptions().SetSize(256 + page.ToJsonString().Length * 2L).SetAbsoluteExpiration(TimeSpan.FromSeconds(60)));
+                }
+                int index = 0;
+                foreach (var item in page.Array("items").OfType<JsonObject>())
+                    if (item.S("id").Length > 0 && seen.Add(item.S("id"))) items.Insert(index++, item.Copy());
+                cursor = page.S("nextItemCursor");
+            }
+        }
     }
     public async Task<JsonNode> Preview(string id, JsonNode body)
     {
@@ -709,5 +780,5 @@ sealed class Desktop(EventHub events, Vault? vault = null) : IAsyncDisposable
             try { await Task.Delay(1000, cancellation); } catch (OperationCanceledException) { break; }
         }
     }
-    public async ValueTask DisposeAsync() { if (ipc != null) await ipc.DisposeAsync(); }
+    public async ValueTask DisposeAsync() { if (ipc != null) await ipc.DisposeAsync(); earlierInputs.Dispose(); }
 }

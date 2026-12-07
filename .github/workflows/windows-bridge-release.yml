@@ -1,0 +1,35 @@
+name: Release Windows bridge
+on:
+  push:
+    tags: ['windows-v*']
+permissions:
+  contents: write
+jobs:
+  publish:
+    if: github.repository == 'cbh2071/codex-remote'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build and verify bridge
+        shell: pwsh
+        run: |
+          $version = ([xml](Get-Content windows/CodexRemote.csproj -Raw)).Project.PropertyGroup.Version
+          if ("windows-v$version" -cne $env:GITHUB_REF_NAME) { throw 'Version mismatch' }
+          dotnet publish windows/CodexRemote.csproj -c Release -r win-x64 --self-contained true -o dist
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $p = Start-Process ./dist/CodexRemote.exe -ArgumentList '--self-test', 'checks.json' -Wait -PassThru
+          $checks = (Get-Content checks.json -Raw | ConvertFrom-Json).results
+          if ($p.ExitCode -or !$checks -or @($checks | Where-Object { !$_.passed }).Count) { throw 'Bridge self-test failed' }
+          Copy-Item LICENSE,THIRD-PARTY-NOTICES.md,README.md -Destination dist
+          Copy-Item -Recurse licenses -Destination dist
+          Compress-Archive dist/* "codex-suixing-$version-windows-x64.zip"
+      - name: Publish Windows download
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $zip = Get-Item codex-suixing-*-windows-x64.zip
+          gh release create $env:GITHUB_REF_NAME $zip.FullName --verify-tag --latest=false --title "codex随行 · Windows 被控端 $($env:GITHUB_REF_NAME.Substring(9))" --notes-file "docs/RELEASE-$env:GITHUB_REF_NAME.md"

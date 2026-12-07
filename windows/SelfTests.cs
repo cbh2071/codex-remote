@@ -11,6 +11,15 @@ static class SelfTests
         void Test(string name, Action action) { try { action(); results.Add(new { name, passed = true }); } catch (Exception e) { results.Add(new { name, passed = false, error = e.Message }); } }
         void Check(bool value) { if (!value) throw new Exception("Assertion failed"); }
         var root = Path.Combine(Path.GetTempPath(), "CodexRemote-test-" + Guid.NewGuid()); var vault = new Vault(root);
+        Test("Pairing address remembers manual selection across restarts and temporary adapter loss", () => {
+            var lan = new NetworkEndpoint(System.Net.IPAddress.Parse("192.168.1.10"), "LAN", false);
+            var tail = new NetworkEndpoint(System.Net.IPAddress.Parse("100.100.1.10"), "Tailscale", true);
+            var first = new NetworkPreference(true, "");
+            Check(first.Select([lan, tail]) == 1 && first.Select([lan]) == 0 && first.Select([]) == -1);
+            vault.Write("preferred-network", new NetworkPreference(false, lan.Url));
+            var saved = vault.Read<NetworkPreference>("preferred-network")!;
+            Check(saved.Select([tail]) == 0 && saved.Select([tail, lan]) == 1);
+        });
         ImageTests.Run(Test, Check, vault, root);
         Test("Project preview requires a real message link and stays in the workspace", () => {
             var folder = Path.Combine(root, "preview");
@@ -134,6 +143,18 @@ static class SelfTests
             Check(ReferenceEquals(Desktop.CurrentView(state, stored, "i"), stored));
             state["turns"]![0]!["items"]![1]!["text"] = "new reply";
             Check(Desktop.CurrentView(state, stored, "i")["live"] == null);
+        });
+        Test("Stored cross-chat delivery restores same-thread input with its original item id", () => {
+            var id = Guid.NewGuid().ToString();
+            var input = "first line\nliteral <input> & code";
+            JsonNode Item(string source, string tool, bool truncated) => J.Node(new { type = "functionCallOutput", id = "delivery", name = tool, @namespace = "codex_app",
+                output = new { text = $"<codex_delegation>\n  <source_thread_id>{source}</source_thread_id>\n  <input>{input}" + (truncated ? "" : "</input>\n</codex_delegation>"), truncated } });
+            JsonArray Messages(JsonNode item) => Desktop.StoredView(id, J.Node(new { turns = new[] { new { id = "t", items = new[] { item } } } }), "instance").Array("messages");
+            var own = Messages(Item(id, "send_message_to_thread", false)).Single()!;
+            Check(own.S("kind") == "userMessage" && own.S("id") == "delivery" && own.S("turnId") == "t" && own.S("text") == input);
+            Check(Messages(Item(Guid.NewGuid().ToString(), "send_message_to_thread", false)).Single().S("kind") == "history");
+            Check(Messages(Item(id, "other", false)).Count == 0);
+            Check(Messages(Item(id, "send_message_to_thread", true)).Single()!["truncated"]!.GetValue<bool>());
         });
         Test("Native editing targets only the latest message and never overrides permissions", () => {
             var state = EditState(); var target = ThreadSettings.EditTarget(state);
