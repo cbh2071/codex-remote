@@ -4,7 +4,13 @@
 
 **个人自用。** 我按自己的手机和电脑环境维护这个版本，更新随个人需要安排，不承诺长期维护或提供技术支持。本衍生版的问题请留在本仓库，上游作者无需为这些改动提供支持。
 
-中文 Android 多电脑 Codex 桌面控制台。Android 10 及以上；每台 Windows x64 电脑运行一个桥接程序，对接这台电脑原来的 Codex 桌面实例。
+运行 Codex 的 Windows 电脑安装被控端桥接；用来查看聊天和发送指令的手机或 Mac 安装控制端。
+
+| 角色 | 平台 | 源码 | 安装包 |
+| --- | --- | --- | --- |
+| 控制端 | Android 10 及以上 | [Android 客户端](android/) | `codex-suixing-preview-*.apk` |
+| 控制端 | macOS | [Mac 客户端及构建说明](clients/macos/) | `Suixing-osx-arm64.zip`（Apple 芯片）或 `Suixing-osx-x64.zip`（Intel） |
+| 被控端 | Windows x64 | [Windows 桥接](windows/) | `codex-suixing-*-windows-x64.zip` |
 
 An unofficial Android companion for monitoring and controlling existing Codex desktop chats on multiple Windows PCs over a local network or private Tailscale connection. No central relay, cloud account transfer, or replacement model backend.
 

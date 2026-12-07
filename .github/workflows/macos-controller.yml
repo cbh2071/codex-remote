@@ -1,0 +1,63 @@
+name: Build Mac client
+on:
+  push:
+    tags: ['macos-v*']
+  pull_request:
+    paths: ['clients/macos/**', '.github/workflows/macos-controller.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    defaults:
+      run:
+        working-directory: clients/macos
+    strategy:
+      matrix:
+        rid: [osx-arm64, osx-x64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Render the workspace on macOS
+        timeout-minutes: 4
+        if: matrix.rid == 'osx-arm64'
+        env:
+          SUIXING_RENDER_DIR: ${{ runner.temp }}/workspace-ui
+        run: |
+          dotnet run --project src -c Debug
+          test -s "$SUIXING_RENDER_DIR/light.png"
+          test -s "$SUIXING_RENDER_DIR/dark.png"
+      - uses: actions/upload-artifact@v4
+        if: matrix.rid == 'osx-arm64'
+        with:
+          name: workspace-ui
+          path: ${{ runner.temp }}/workspace-ui/*.png
+      - run: python3 tools/package.py "${{ matrix.rid }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Suixing-${{ matrix.rid }}
+          path: clients/macos/dist/Suixing-${{ matrix.rid }}.zip
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: Suixing-*
+          merge-multiple: true
+          path: packages
+      - name: Publish Mac builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" packages/Suixing-osx-{arm64,x64}.zip \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --latest=false --title "codex随行 · Mac 控制端 $TAG" \
+            --notes 'Mac 客户端通过局域网或 Tailscale 连接 Windows 随行桥接，默认使用省流模式。Apple 芯片下载 arm64，Intel 芯片下载 x64。解压后打开 Suixing.app。安装包采用临时签名，未经 Apple 公证。个人自用，不承诺后续更新。'
+

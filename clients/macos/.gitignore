@@ -1,0 +1,8 @@
+bin/
+obj/
+dist/
+.DS_Store
+*.user
+*.pfx
+*.pem
+
