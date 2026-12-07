@@ -10,7 +10,6 @@ namespace Suixing;
 internal sealed partial class Workspace
 {
     Devices devices = new(null, []);
-    readonly Tailnet network = new();
     LocalState? cache;
     void Persist(Saved s)
     {
@@ -24,7 +23,7 @@ internal sealed partial class Workspace
         drafts.Clear(); draftImages.Clear(); forkReceipts.Clear(); pendingModel = null; draftProject = ""; draftTitle = "";
         selected = ""; creating = false; view = null; stored = null; cache = null; draft.Text = ""; UpdateImages();
         filter.Text = ""; messageSignature = ""; messages.Children.Clear(); Populate();
-        if (s == null) { title.Text = "随行"; note.Text = "请选择要连接的电脑。"; Controls(); return; }
+        if (s == null) { title.Text = "codex随行"; note.Text = "请选择要连接的电脑。"; Controls(); return; }
         if (s.CacheKey == null) s = s with { CacheKey = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)) };
         Persist(s); stored = s; cache = new(s);
         var savedDrafts = cache.Read("drafts");
@@ -36,7 +35,7 @@ internal sealed partial class Workspace
         var nav = cache.Read("navigation");
         if(nav?["unread"] is System.Text.Json.Nodes.JsonObject badges) foreach(var pair in badges) unread[pair.Key]=pair.Value?.ToString() ?? "";
         if (nav != null) { Catalog(nav); var id = nav.Str("selected"); if (Guid.TryParseExact(id, "D", out _)) Select(id, false); }
-        api = new(s.Host, s.Host.PeerId == null ? null : network.Start());
+        api = new(s.Host);
         MonitorOtherHosts(); Controls();
     }
     void SaveDrafts()
@@ -97,7 +96,7 @@ internal sealed partial class Workspace
                 if(!await Dialog("更改连接地址","输入 Windows 桥接显示的私网 HTTPS 地址。","验证并保存",field)) return;
                 var candidate=original with {Url=PairCode.Address(field.Text?.Trim() ?? "")};
                 if(candidate.PeerId!=null && !Tailnet.IsTailIp(new Uri(candidate.Url).Host)) candidate=candidate with {PeerId=null};
-                using var client=new Bridge(candidate,candidate.PeerId!=null ? network.Start() : null);
+                using var client=new Bridge(candidate);
                 var status=await client.Request("status",ct:lifetime.Token);
                 if(status.Str("hostId")!=original.HostId) throw new IOException("目标电脑身份不匹配。");
                 next=stored with { Host=candidate };
@@ -111,7 +110,7 @@ internal sealed partial class Workspace
                     note.Text = "正在连接 " + peer.Name + "…";
                     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
                     timeout.CancelAfter(TimeSpan.FromSeconds(35));
-                    host = await network.Connect(peer, known, timeout.Token);
+                    host = await Tailnet.Connect(peer, known, timeout.Token);
                 }
                 else
                 {
@@ -155,24 +154,7 @@ internal sealed partial class Workspace
     async Task<Peer?> Discover()
     {
         var ct = lifetime.Token;
-        var status = await network.Status(ct);
-        if (status.Str("BackendState") != "Running")
-        {
-            if (status.Str("BackendState") == "NeedsLogin") status = await network.Status(ct, true);
-            bool opened = false;
-            for (var i = 0; i < 120 && status.Str("BackendState") != "Running"; i++)
-            {
-                if (!opened && Uri.TryCreate(status.Str("AuthURL"), UriKind.Absolute, out var url) &&
-                    url.Scheme == "https" && url.Host == "login.tailscale.com" && url.UserInfo == "")
-                {
-                    if (!await Confirm("登录 Tailscale","使用 Windows 电脑所属的 Tailscale 账号登录。","打开浏览器")) return null;
-                    opened = await Launcher.LaunchUriAsync(url);
-                    if (!opened) throw new IOException("无法打开 Tailscale 登录页。");
-                }
-                note.Text = status.Str("BackendState") == "NeedsMachineAuth" ? "等待 Tailscale 管理员批准这台 Mac…" : "等待内置 Tailscale 连接…";
-                await Task.Delay(1000,ct); status = await network.Status(ct);
-            }
-        }
+        var status = await Tailnet.Status(ct);
         var peers = Tailnet.Peers(status);
         if (peers.Count == 0) throw new IOException("同一账号下没有可见的 Windows 电脑。");
         var choice = await Choose("我的 Tailscale 电脑", peers.Select(p => new Choice(p.Id,p.ToString())),

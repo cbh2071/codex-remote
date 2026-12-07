@@ -1,5 +1,5 @@
 <Window xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        x:Class="Suixing.Workspace" x:ClassModifier="internal" Title="随行" Width="1100" Height="760" MinWidth="630" MinHeight="490"
+        x:Class="Suixing.Workspace" x:ClassModifier="internal" Title="codex随行" Width="1100" Height="760" MinWidth="630" MinHeight="490"
         Background="{DynamicResource Paper}" Foreground="{DynamicResource Ink}">
   <Window.Resources>
     <ResourceDictionary>
@@ -59,7 +59,7 @@
     <Grid Grid.Column="1" RowDefinitions="Auto,*,Auto" Margin="0">
       <Grid ColumnDefinitions="Auto,*,Auto" Margin="14,10,14,6">
         <Button x:Name="SidebarAction" Classes="flat" ToolTip.Tip="展开或收起侧栏"/>
-        <TextBlock Grid.Column="1" x:Name="ChatTitle" Text="随行" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="9,0"/>
+        <TextBlock Grid.Column="1" x:Name="ChatTitle" Text="codex随行" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="9,0"/>
         <StackPanel Grid.Column="2" Orientation="Horizontal">
           <Button x:Name="FilesAction" Classes="flat" Content="项目侧栏"/>
           <Button x:Name="ForkAction" Classes="flat" Content="Fork"/>

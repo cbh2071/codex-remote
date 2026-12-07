@@ -50,12 +50,10 @@ internal sealed class Bridge : IDisposable
 {
     public Host Host { get; }
     readonly HttpClient http;
-    readonly IWebProxy? proxy;
-    public Bridge(Host host, IWebProxy? proxy = null)
+    public Bridge(Host host)
     {
         Host = host;
-        this.proxy = proxy;
-        var handler = new HttpClientHandler { AllowAutoRedirect = false, UseProxy = proxy != null, Proxy = proxy, UseCookies = false };
+        var handler = new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false, UseCookies = false };
         handler.ServerCertificateCustomValidationCallback = (_, cert, _, _) => Matches(cert);
         http = new(handler) { BaseAddress = new Uri(host.Url + "/api/v1/"), Timeout = TimeSpan.FromSeconds(70),
             MaxResponseContentBufferSize = 32 * 1024 * 1024 };
@@ -88,11 +86,11 @@ internal sealed class Bridge : IDisposable
         if (!res.IsSuccessStatusCode) throw new IOException(JsonNode.Parse(await res.Content.ReadAsStringAsync(ct)).Str("error"));
         return upload == null ? await res.Content.ReadAsByteArrayAsync(ct) : [];
     }
-    public static async Task<Host> Pair(PairCode code, IWebProxy? proxy = null)
+    public static async Task<Host> Pair(PairCode code)
     {
-        using var client = new Bridge(code.Host, proxy);
+        using var client = new Bridge(code.Host);
         var reply = await client.Request("pair", new() { ["hostId"] = code.Host.HostId, ["secret"] = code.Secret,
-            ["deviceName"] = "随行 Mac" });
+            ["deviceName"] = "codex随行 Mac" });
         if (reply.Str("hostId") != code.Host.HostId || !PairCode.Hex64(reply.Str("token")))
             throw new IOException("配对响应身份不符");
         return code.Host with { Token = reply.Str("token"), Name = reply.Str("name") };
@@ -100,7 +98,7 @@ internal sealed class Bridge : IDisposable
     public async Task Listen(string instance, long after, Func<JsonNode,Task> receive, CancellationToken ct)
     {
         using var socket = new ClientWebSocket();
-        socket.Options.Proxy = proxy;
+        socket.Options.Proxy = null;
         socket.Options.RemoteCertificateValidationCallback = (_, cert, _, _) => Matches(cert);
         socket.Options.SetRequestHeader("Authorization", "Bearer " + Host.Token);
         var url = new UriBuilder(Host.Url) { Scheme = "wss", Path = "/api/v1/events",

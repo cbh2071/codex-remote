@@ -5,7 +5,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AssemblyName>Suixing</AssemblyName>
-    <Version>0.3.2</Version>
+    <Version>0.3.3</Version>
     <RuntimeIdentifiers>osx-arm64;osx-x64</RuntimeIdentifiers>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
   </PropertyGroup>

@@ -1,9 +1,8 @@
 using System.Net;
-using System.Net.Http.Headers;
-using System.Runtime.InteropServices;
+using System.Diagnostics;
+using System.Net.Security;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
-using System.Text;
 using System.Text.Json.Nodes;
 
 namespace Suixing;
@@ -13,18 +12,21 @@ internal sealed record Peer(string Id, string Name, string Ip, bool Online)
     public override string ToString() => $"{Name} · {Ip}" + (Online ? "" : " · 离线");
 }
 
-internal sealed class Tailnet(string? stateDirectory = null) : IDisposable
+internal static class Tailnet
 {
-    const string Lib = "tailscale";
-    [DllImport(Lib)] static extern int tailscale_new();
-    [DllImport(Lib)] static extern int tailscale_set_dir(int id, [MarshalAs(UnmanagedType.LPUTF8Str)] string value);
-    [DllImport(Lib)] static extern int tailscale_set_hostname(int id, string value);
-    [DllImport(Lib)] static extern int tailscale_set_logfd(int id, int fd);
-    [DllImport(Lib)] static extern int tailscale_loopback(int id, [Out] byte[] addr, nuint length, [Out] byte[] proxy, [Out] byte[] local);
-    [DllImport(Lib)] static extern int tailscale_close(int id);
-    int handle = -1;
-    HttpClient? local;
-    WebProxy? proxy;
+    static Process Command(params string[] args)
+    {
+        string[] paths = ["/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),"Applications/Tailscale.app/Contents/MacOS/Tailscale"),
+            "/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale"];
+        var path = paths.FirstOrDefault(File.Exists) ?? throw new IOException("请先在 Mac 安装并连接 Tailscale，或使用局域网配对码。");
+        var start = new ProcessStartInfo(path) { UseShellExecute=false, RedirectStandardOutput=true,
+            RedirectStandardInput=true, RedirectStandardError=true };
+        start.Environment["TAILSCALE_BE_CLI"]="1";
+        foreach (var arg in args) start.ArgumentList.Add(arg);
+        return Process.Start(start) ?? throw new IOException("无法启动系统 Tailscale 命令行。");
+    }
+    static void Stop(Process p) { if (!p.HasExited) { try { p.Kill(); } catch(InvalidOperationException) {} } }
     public static bool IsTailIp(string value) => IPAddress.TryParse(value, out var ip) &&
         ip.ToString() == value && ip.GetAddressBytes() is [100, >= 64 and <= 127, _, _];
     public static List<Peer> Peers(JsonNode status)
@@ -32,7 +34,7 @@ internal sealed class Tailnet(string? stateDirectory = null) : IDisposable
         var self = status["Self"];
         if (status.Str("BackendState") != "Running" || !ulong.TryParse(self.Str("UserID"), out var owner) ||
             owner == 0 || self.Str("ID") == "" || self.Rows("Tags").Any())
-            throw new IOException("请先使用个人账号登录内置 Tailscale。");
+            throw new IOException("请在 Mac 的 Tailscale 中连接 Windows 所属的个人账号，然后重新查找电脑。");
         var result = new List<Peer>();
         foreach (var pair in status["Peer"] as JsonObject ?? [])
         {
@@ -45,37 +47,17 @@ internal sealed class Tailnet(string? stateDirectory = null) : IDisposable
         }
         return result.OrderByDescending(x => x.Online).ThenBy(x => x.Name).ThenBy(x => x.Ip).ToList();
     }
-    public WebProxy Start()
+    public static async Task<JsonNode> Status(CancellationToken ct)
     {
-        if (proxy != null) return proxy;
-        if (!OperatingSystem.IsMacOS()) throw new PlatformNotSupportedException("内置 Tailscale 需要 macOS。");
-        var dir = stateDirectory ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-            "Library", "Application Support", "org.suixing.mac", "tailnet");
-        Directory.CreateDirectory(dir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-        handle = tailscale_new();
+        using var deadline=CancellationTokenSource.CreateLinkedTokenSource(ct); deadline.CancelAfter(TimeSpan.FromSeconds(10));
+        using var p=Command("status","--json");
         try
         {
-            byte[] addr = new byte[256], pw = new byte[33], control = new byte[33];
-            if (handle < 0 || tailscale_set_dir(handle, dir) != 0 || tailscale_set_hostname(handle, "codex-mac") != 0 ||
-                tailscale_set_logfd(handle, -1) != 0 || tailscale_loopback(handle, addr, 256, pw, control) != 0)
-                throw new IOException("内置 Tailscale 未能启动。");
-            static string Value(byte[] bytes) => Encoding.ASCII.GetString(bytes).TrimEnd('\0');
-            if (!IPEndPoint.TryParse(Value(addr), out var ep) || !ep.Address.Equals(IPAddress.Loopback) ||
-                Value(pw).Length != 32 || Value(control).Length != 32) throw new IOException("内置网络端点无效。");
-            local = new(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false }) {
-                BaseAddress = new($"http://{ep}/localapi/v0/"), Timeout = TimeSpan.FromSeconds(12) };
-            local.DefaultRequestHeaders.Host = "local-tailscaled.sock";
-            local.DefaultRequestHeaders.Add("Sec-Tailscale", "localapi");
-            local.DefaultRequestHeaders.Authorization = new("Basic", Convert.ToBase64String(Encoding.ASCII.GetBytes(":" + Value(control))));
-            return proxy = new WebProxy($"socks5://{ep}") { Credentials = new NetworkCredential("tsnet", Value(pw)) };
-        }
-        catch { Dispose(); throw; }
-    }
-    public async Task<JsonNode> Status(CancellationToken ct, bool login = false)
-    {
-        Start();
-        if (login) { using var reply = await local!.PostAsync("login-interactive", new ByteArrayContent([]), ct); reply.EnsureSuccessStatusCode(); }
-        return JsonNode.Parse(await local!.GetStringAsync("status?peers=true", ct))!;
+            var output=p.StandardOutput.ReadToEndAsync(deadline.Token); p.BeginErrorReadLine();
+            await p.WaitForExitAsync(deadline.Token);
+            if(p.ExitCode!=0) throw new IOException("系统 Tailscale 未连接，请先在 Mac 上打开 Tailscale。");
+            return JsonNode.Parse(await output) ?? throw new IOException("系统 Tailscale 未返回设备列表。");
+        } finally { Stop(p); }
     }
     public static Host Identify(X509Certificate2 cert, Peer peer)
     {
@@ -85,7 +67,7 @@ internal sealed class Tailnet(string? stateDirectory = null) : IDisposable
             throw new IOException("此节点没有提供有效的随行桥接证书。");
         return new(id.ToString(), peer.Name, $"https://{peer.Ip}:48761", cert.GetCertHashString(HashAlgorithmName.SHA256), "", peer.Id);
     }
-    public async Task<Host> Connect(Peer peer, IEnumerable<Host> known, CancellationToken ct)
+    public static async Task<Host> Connect(Peer peer, IEnumerable<Host> known, CancellationToken ct)
     {
         async Task Verify()
         {
@@ -94,15 +76,23 @@ internal sealed class Tailnet(string? stateDirectory = null) : IDisposable
         }
         await Verify();
         Host? candidate = null;
-        // First TLS contact is confined to the authenticated node's SOCKS tunnel. No bearer is sent.
-        using (var probe = new HttpClient(new HttpClientHandler { UseProxy = true, Proxy = Start(), AllowAutoRedirect = false,
-            ServerCertificateCustomValidationCallback = (_, cert, _, _) => cert != null && (candidate = Identify(cert, peer)) != null })
-            { Timeout = TimeSpan.FromSeconds(15) })
-        using (await probe.GetAsync($"https://{peer.Ip}:48761/api/v1/status", HttpCompletionOption.ResponseHeadersRead, ct)) { }
+        // The daemon dials the selected node. Bootstrap the pin before using ordinary system routes.
+        using (var p=Command("nc",peer.Ip,"48761"))
+        try
+        {
+            p.BeginErrorReadLine();
+            using var pipe=new CliPipe(p.StandardOutput.BaseStream,p.StandardInput.BaseStream);
+            using var tls=new SslStream(pipe,false,(_,cert,_,_)=>{
+                if(cert==null) return false;
+                using var leaf=X509CertificateLoader.LoadCertificate(cert.GetRawCertData());
+                candidate=Identify(leaf,peer); return true;
+            });
+            await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions { TargetHost=peer.Ip },ct);
+        } finally { Stop(p); }
         if (candidate == null) throw new IOException("无法识别桥接。");
         await Verify();
         var previous = Trusted(candidate, known);
-        using var bridge = new Bridge(candidate with { Token = previous?.Token ?? "" }, Start());
+        using var bridge = new Bridge(candidate with { Token = previous?.Token ?? "" });
         var reply = previous == null ? await bridge.Request("tailnet-pair", new() { ["hostId"] = candidate.HostId }, ct)
             : await bridge.Request("status", ct:ct);
         if (reply.Str("hostId") != candidate.HostId || (previous == null && !PairCode.Hex64(reply.Str("token"))))
@@ -120,9 +110,19 @@ internal sealed class Tailnet(string? stateDirectory = null) : IDisposable
         }
         return known.FirstOrDefault(h => h.HostId == candidate.HostId);
     }
-    public void Dispose()
+    sealed class CliPipe(Stream input, Stream output) : Stream
     {
-        local?.Dispose(); local = null; proxy = null;
-        if (handle >= 0) { tailscale_close(handle); handle = -1; }
+        public override bool CanRead=>true;
+        public override bool CanWrite=>true;
+        public override bool CanSeek=>false;
+        public override long Length=>throw new NotSupportedException();
+        public override long Position { get=>throw new NotSupportedException(); set=>throw new NotSupportedException(); }
+        public override long Seek(long offset,SeekOrigin origin)=>throw new NotSupportedException();
+        public override void SetLength(long value)=>throw new NotSupportedException();
+        public override int Read(byte[] b,int i,int n)=>input.Read(b,i,n);
+        public override ValueTask<int> ReadAsync(Memory<byte> b,CancellationToken ct=default)=>input.ReadAsync(b,ct);
+        public override void Write(byte[] b,int i,int n)=>output.Write(b,i,n);
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> b,CancellationToken ct=default)=>output.WriteAsync(b,ct);
+        public override void Flush()=>output.Flush();
     }
 }

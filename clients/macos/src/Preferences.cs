@@ -48,7 +48,7 @@ internal sealed partial class Workspace
     {
             var info=new ProcessStartInfo("/usr/bin/osascript") { UseShellExecute=false };
             info.ArgumentList.Add("-e"); info.ArgumentList.Add(status=="needsInput" ?
-                "display notification \"有一个会话需要处理\" with title \"Codex 随行\"" : "display notification \"有一个任务已结束\" with title \"Codex 随行\"");
+                "display notification \"有一个会话需要处理\" with title \"codex随行\"" : "display notification \"有一个任务已结束\" with title \"codex随行\"");
             using var p=Process.Start(info);
     }
     CancellationTokenSource? otherMonitors;
@@ -74,7 +74,7 @@ internal sealed partial class Workspace
         {
             try
             {
-                using var bridge=new Bridge(saved.Host,saved.Host.PeerId==null ? null : network.Start());
+                using var bridge=new Bridge(saved.Host);
                 var status=await bridge.Request("status",ct:ct);
                 if(status.Str("hostId")!=saved.Host.HostId || !Guid.TryParse(status.Str("instanceId"),out _)) throw new IOException("电脑身份不匹配");
                 if(status.Str("instanceId")!=instance){instance=status.Str("instanceId");prior.Clear();sequence=0;}
@@ -137,7 +137,7 @@ internal sealed partial class Workspace
             } finally { File.Delete(tmp); }
             var item=await StorageProvider.TryGetFileFromPathAsync(path);
             if(item!=null) await Launcher.LaunchFileAsync(item);
-            note.Text="新版已下载并校验。退出随行后，用解压出的 Suixing.app 替换旧版。";
+            note.Text="新版已下载并校验。退出 codex随行 后，用解压出的 codex随行.app 替换旧版。";
         } finally { updating=false; UpdateAction.IsEnabled=true; }
     }
 }

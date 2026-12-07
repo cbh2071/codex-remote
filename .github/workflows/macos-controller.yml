@@ -28,10 +28,6 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 10.0.x
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.27.4'
-          cache: false
       - run: dotnet run --project src -- --self-test
       - name: Render the workspace on macOS
         timeout-minutes: 4
@@ -54,8 +50,13 @@ jobs:
             tail -28 "$RUNNER_TEMP/package.log" | while IFS= read -r line; do echo "::error::$line"; done
             exit 1
           }
-      - name: Smoke test the packaged embedded node
-        run: dist/${{ matrix.rid }}/Suixing.app/Contents/MacOS/Suixing --tailnet-check
+      - name: Verify packaged client and icon
+        run: |
+          app="dist/${{ matrix.rid }}/codex随行.app"
+          "$app/Contents/MacOS/Suixing" --self-test
+          test ! -e "$app/Contents/MacOS/libtailscale.dylib"
+          iconutil -c iconset "$app/Contents/Resources/AppIcon.icns" -o "$RUNNER_TEMP/check.iconset"
+          test -s "$RUNNER_TEMP/check.iconset/icon_512x512@2x.png"
       - uses: actions/upload-artifact@v4
         with:
           name: Suixing-${{ matrix.rid }}
@@ -79,5 +80,5 @@ jobs:
         run: |
           gh release create "$TAG" packages/Suixing-osx-{arm64,x64}.zip \
             --repo "$GITHUB_REPOSITORY" --verify-tag --latest=false --title "codex随行 · Mac 控制端 $TAG" \
-            --notes 'macOS 15 或以上。Apple 芯片下载 arm64，Intel 下载 x64。解压后打开 Suixing.app。支持内置 Tailscale 同账号免码选电脑、按项目查看历史、模型选择、文件侧栏和会话控制。首次免码连接需在 Windows 桥接开启「允许我的 Tailscale 设备免扫码连接」。临时签名，未经 Apple 公证。个人自用。'
+            --notes 'macOS 15 或以上。Apple 芯片下载 arm64，Intel 下载 x64。解压后打开 codex随行.app。使用 Mac 系统的 Tailscale，同账号可免码选择电脑，局域网仍可用配对码。保留已有配对、缓存和更新入口。临时签名，未经 Apple 公证。'
 

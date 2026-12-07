@@ -41,19 +41,6 @@ internal static class Diagnostics
         Console.WriteLine("PASS peer filtering, identity/pin rejection, Keychain migration, host isolation, authenticated cache, Mac asset filtering.");
         return 0;
     }
-    public static async Task<int> TailnetCheck()
-    {
-        var path=Directory.CreateTempSubdirectory("suixing-tailnet-test-");
-        try
-        {
-            using var net=new Tailnet(path.FullName);
-            using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(30));
-            var status=await net.Status(timeout.Token);
-            if (status.Str("BackendState").Length==0) throw new InvalidDataException("LocalAPI returned no backend state");
-            Console.WriteLine("PASS packaged native node and authenticated LocalAPI"); return 0;
-        }
-        finally { path.Delete(true); }
-    }
     // The supplied file belongs to --phone-test, a separate bridge identity.
     public static async Task<int> ReadOnly(string fixtureFile)
     {

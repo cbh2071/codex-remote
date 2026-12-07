@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="tile" x2=".83" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#286155"/><stop offset=".57" stop-color="#123E37"/><stop offset="1" stop-color="#092B2A"/>
+    </linearGradient>
+    <linearGradient id="wing" x1="0" y1="0" x2="1" y2=".85">
+      <stop stop-color="#F2FFD1"/><stop offset=".6" stop-color="#D5F888"/><stop offset="1" stop-color="#B2E668"/>
+    </linearGradient>
+  </defs>
+  <rect x="68" y="82" width="888" height="882" rx="210" fill="#092B28" opacity=".18"/>
+  <rect x="68" y="64" width="888" height="888" rx="210" fill="url(#tile)"/>
+  <rect x="75" y="71" width="874" height="874" rx="204" fill="none" stroke="#ACD7BD" stroke-opacity=".18" stroke-width="6"/>
+  <path d="M253 344 Q236 318 269 322 L467 347 Q481 349 491 360 L616 490 Q630 505 614 521 L357 712 Q340 725 320 721 L249 709 Q228 705 244 687 L406 504 Z" fill="url(#wing)"/>
+  <path d="M406 504 L614 500 Q630 503 614 521 L357 712 Q340 725 320 721 L249 709 Q228 705 244 687 Z" fill="#73D9AA"/>
+  <path d="M406 504 L614 500 L435 526 Z" fill="#4BAA89"/>
+  <path d="M541 642 Q550 633 565 633 H748 Q767 633 756 650 L724 701 Q717 713 701 713 H498 Q478 713 493 696 Z" fill="#E0F8CF"/>
+</svg>

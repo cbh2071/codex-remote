@@ -105,7 +105,7 @@ internal sealed partial class Workspace : Window
             if (busy || writing || OwnedWindows.Count != 0) return;
             idle.Stop(); suspended = true; events?.Cancel(); retry.Stop(); coalesce.Stop(); fresh = false; Controls(); };
         Activated += async (_,_) => { idle.Stop(); if (suspended) { suspended = false; if (!busy && !writing) await Do(Sync); } };
-        Closed += (_,_) => { SaveDrafts(); idle.Stop(); retry.Stop(); coalesce.Stop(); lifetime.Cancel(); otherMonitors?.Cancel(); events?.Cancel(); api?.Dispose(); network.Dispose(); };
+        Closed += (_,_) => { SaveDrafts(); idle.Stop(); retry.Stop(); coalesce.Stop(); lifetime.Cancel(); otherMonitors?.Cancel(); events?.Cancel(); api?.Dispose(); };
         Opened += async (_,_) => await Do(async () => {
 #if DEBUG
             if (Environment.GetEnvironmentVariable("SUIXING_RENDER_DIR") is { Length: > 0 } directory)
@@ -161,7 +161,7 @@ internal sealed partial class Workspace : Window
         drafts[creating ? "new" : selected] = draft.Text ?? "";
         selectionVersion++; selected = id; creating = newChat; view = null; fresh = newChat && ready;
         messageSignature = ""; messages.Children.Clear();
-        title.Text = newChat ? "新会话" : entries.FirstOrDefault(e => e.Id == id)?.Name ?? "随行";
+        title.Text = newChat ? "新会话" : entries.FirstOrDefault(e => e.Id == id)?.Name ?? "codex随行";
         pendingModel = null;
         note.Text = newChat ? "创建位置：" + ProjectLabel : "正在读取会话…";
         if (!newChat && Guid.TryParseExact(id,"D",out _) && cache?.Read(id) is { } cached && cached.Str("threadId") == id)

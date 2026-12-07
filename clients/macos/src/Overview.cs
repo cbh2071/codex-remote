@@ -38,7 +38,7 @@ internal sealed partial class Workspace
             {
                 try
                 {
-                    using var client=new Bridge(s.Host,s.Host.PeerId!=null ? network.Start() : null);
+                    using var client=new Bridge(s.Host);
                     var data=await client.Request("threads",ct:cancel.Token);
                     if(data.Str("hostId")!=s.Host.HostId || !Guid.TryParseExact(data.Str("instanceId"),"D",out _)) throw new IOException("电脑身份不匹配");
                     var names=new Dictionary<string,string>(); var collected=new Dictionary<string,Entry>();
