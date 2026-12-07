@@ -43,7 +43,10 @@
         <Grid Grid.Row="4" ColumnDefinitions="*,Auto" Margin="2,8,0,0">
           <Button Grid.Column="1" x:Name="OptionsAction" Classes="flat" ToolTip.Tip="连接设置">
             <Button.Flyout><Flyout><StackPanel Spacing="6"><TextBlock Text="连接设置" FontWeight="SemiBold"/>
-              <CheckBox x:Name="ManualMode" Content="省流模式 · 仅手动刷新" IsChecked="True"/>
+              <CheckBox x:Name="ManualMode" Content="省流模式 · 仅手动刷新"/>
+              <CheckBox x:Name="MonitorMode" Content="窗口在后台时继续关注并提醒"/>
+              <ComboBox x:Name="ThemeMode" SelectedIndex="0"><ComboBoxItem>跟随系统</ComboBoxItem><ComboBoxItem>浅色</ComboBoxItem><ComboBoxItem>深色</ComboBoxItem></ComboBox>
+              <Button x:Name="UpdateAction" Classes="flat" Content="检查 Mac 更新"/>
             </StackPanel></Flyout></Button.Flyout>
           </Button>
           <Button x:Name="ConnectAction" Classes="flat" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left"/>
@@ -54,7 +57,11 @@
       <Grid ColumnDefinitions="Auto,*,Auto" Margin="14,10,14,6">
         <Button x:Name="SidebarAction" Classes="flat" ToolTip.Tip="展开或收起侧栏"/>
         <TextBlock Grid.Column="1" x:Name="ChatTitle" Text="随行" FontSize="14" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="9,0"/>
-        <Button Grid.Column="2" x:Name="RefreshAction" Classes="flat" ToolTip.Tip="刷新会话"/>
+        <StackPanel Grid.Column="2" Orientation="Horizontal">
+          <Button x:Name="FilesAction" Classes="flat" Content="项目侧栏"/>
+          <Button x:Name="ForkAction" Classes="flat" Content="Fork"/>
+          <Button x:Name="RefreshAction" Classes="flat" ToolTip.Tip="刷新会话"/>
+        </StackPanel>
       </Grid>
       <Grid Grid.Row="1">
         <ScrollViewer x:Name="TranscriptScroll" HorizontalScrollBarVisibility="Disabled">
@@ -70,10 +77,15 @@
       </Grid>
       <Grid Grid.Row="2" Margin="25,0,25,16" MaxWidth="780" RowDefinitions="Auto,Auto">
         <Border Grid.Row="0" Background="{DynamicResource Paper}" CornerRadius="18" BorderBrush="{DynamicResource Edge}" BorderThickness="1" Padding="12,8,9,8" BoxShadow="0 2 7 0 #11000000">
-          <Grid RowDefinitions="Auto,Auto">
-            <TextBox x:Name="DraftField" Classes="clean" Padding="4,5" Watermark="给 Codex 发消息…" AcceptsReturn="True" TextWrapping="Wrap" MaxLength="32000" MinHeight="48" MaxHeight="148"/>
-            <Grid Grid.Row="1" ColumnDefinitions="*,Auto">
-              <TextBlock x:Name="ModelLabel" Classes="muted" Margin="5,0,6,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+          <Grid RowDefinitions="Auto,Auto,Auto">
+            <WrapPanel x:Name="Attachments"/>
+            <TextBox Grid.Row="1" x:Name="DraftField" Classes="clean" Padding="4,5" Watermark="给 Codex 发消息…" AcceptsReturn="True" TextWrapping="Wrap" MaxLength="32000" MinHeight="48" MaxHeight="148"/>
+            <Grid Grid.Row="2" ColumnDefinitions="*,Auto">
+              <StackPanel Orientation="Horizontal">
+                <Button x:Name="ModelAction" Classes="flat"><TextBlock x:Name="ModelLabel" MaxWidth="155" TextTrimming="CharacterEllipsis"/></Button>
+                <Button x:Name="ProjectAction" Classes="flat" Content="创建位置"/>
+                <Button x:Name="ImageAction" Classes="flat" Content="＋图片"/>
+              </StackPanel>
               <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="5">
                 <Button x:Name="ReviewAction" Classes="flat" Content="核对上次操作"/>
                 <Button x:Name="ActivateAction" Classes="flat" Content="在 Windows 打开"/>

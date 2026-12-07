@@ -36,6 +36,10 @@ internal sealed partial class Workspace : Window
     readonly CancellationTokenSource lifetime = new();
     CancellationTokenSource? events;
     readonly DispatcherTimer coalesce = new() { Interval = TimeSpan.FromSeconds(4) };
+    readonly DispatcherTimer retry = new() { Interval = TimeSpan.FromSeconds(4) };
+    readonly DispatcherTimer saveTimer = new() { Interval = TimeSpan.FromMilliseconds(450) };
+    readonly DispatcherTimer idle = new() { Interval = TimeSpan.FromSeconds(30) };
+    bool loaded, suspended;
     record Entry(string Id, string Name, string Project) { public override string ToString() => Name; }
     record ProjectRow(string Key, string Title, bool Closed);
     readonly HashSet<string> collapsed = new(StringComparer.OrdinalIgnoreCase);
@@ -51,6 +55,7 @@ internal sealed partial class Workspace : Window
     {
         InitializeComponent();
         ConfigureAppearance();
+        ConfigureFeatures();
         KeyDown += (_, e) =>
         {
             if (e.Handled || e.KeyModifiers != KeyModifiers.Meta) return;
@@ -63,11 +68,13 @@ internal sealed partial class Workspace : Window
         connect.Click += async (_,_) => await Do(ConfigureHost);
         refresh.Click += async (_,_) => await Do(Sync);
         manual.IsCheckedChanged += async (_,_) => {
-            if (manual.IsChecked == true) { events?.Cancel(); coalesce.Stop(); }
+            if (!loaded) return;
+            SavePreferences();
+            if (manual.IsChecked == true) { events?.Cancel(); coalesce.Stop(); retry.Stop(); }
             else if (api != null) await Do(Sync);
         };
         create.Click += (_,_) => StartDraft();
-        send.Click += async (_,_) => await Do(() => Execute(creating ? "create" : Active ? "steer" : "send"));
+        send.Click += async (_,_) => await Do(() => Execute(SendKind));
         stop.Click += async (_,_) => await Do(async () => {
             var turn = view.Str("activeTurnId"); var thread = selected;
             if (await Confirm("中断任务", "中断 Windows 上这个会话的当前轮次？", "中断") && selected == thread && view.Str("activeTurnId") == turn)
@@ -87,11 +94,18 @@ internal sealed partial class Workspace : Window
             if (threads.SelectedItem is not Entry e) return;
             Select(e.Id, false); await Do(ReadHistory);
         };
-        draft.TextChanged += (_,_) => Controls();
+        draft.TextChanged += (_,_) => { if (cache != null) { saveTimer.Stop(); saveTimer.Start(); } Controls(); };
         draft.KeyDown += async (_,e) => { if (e.Key == Key.Enter && e.KeyModifiers.HasFlag(KeyModifiers.Meta) && send.IsEnabled)
-            { e.Handled = true; await Do(() => Execute(creating ? "create" : Active ? "steer" : "send")); } };
+            { e.Handled = true; await Do(() => Execute(SendKind)); } };
         coalesce.Tick += async (_,_) => { coalesce.Stop(); await Do(ReadHistory); };
-        Closed += (_,_) => { coalesce.Stop(); lifetime.Cancel(); events?.Cancel(); api?.Dispose(); };
+        saveTimer.Tick += (_,_) => SaveDrafts();
+        retry.Tick += async (_,_) => { retry.Stop(); if (!busy && !writing && !suspended) await Do(Sync); else if (!suspended) ScheduleRetry(); };
+        Deactivated += (_,_) => { if (loaded && MonitorMode.IsChecked != true) idle.Start(); };
+        idle.Tick += (_,_) => { if (IsActive || MonitorMode.IsChecked == true) { idle.Stop(); return; }
+            if (busy || writing || OwnedWindows.Count != 0) return;
+            idle.Stop(); suspended = true; events?.Cancel(); retry.Stop(); coalesce.Stop(); fresh = false; Controls(); };
+        Activated += async (_,_) => { idle.Stop(); if (suspended) { suspended = false; if (!busy && !writing) await Do(Sync); } };
+        Closed += (_,_) => { SaveDrafts(); idle.Stop(); retry.Stop(); coalesce.Stop(); lifetime.Cancel(); events?.Cancel(); api?.Dispose(); network.Dispose(); };
         Opened += async (_,_) => await Do(async () => {
 #if DEBUG
             if (Environment.GetEnvironmentVariable("SUIXING_RENDER_DIR") is { Length: > 0 } directory)
@@ -101,9 +115,9 @@ internal sealed partial class Workspace : Window
             }
 #endif
             if (!OperatingSystem.IsMacOS()) { note.Text = "请在 macOS 上配对电脑。"; return; }
-            stored = Keychain.Load();
-            if (stored != null) { Attach(stored); await Sync(); }
-            else note.Text = "在 Windows 随行桥接里复制配对码，然后点左侧「配对电脑」。";
+            LoadPreferences(); loaded = true; devices = Keychain.Load();
+            Attach(devices.Hosts.Find(x => x.Host.HostId == devices.Active) ?? devices.Hosts.FirstOrDefault());
+            if (stored != null) await Sync();
         });
         Controls();
     }
@@ -117,14 +131,18 @@ internal sealed partial class Workspace : Window
     }
     void Controls()
     {
-        bool valid = ready && fresh && !busy && !writing && stored?.Pending == null;
-        bool live = view != null && view["live"]?.GetValue<bool>() != false;
-        bool requests = view.Rows("requests").Any();
         UpdateAppearance();
-        send.IsEnabled = valid && (creating || live && !requests) && !string.IsNullOrWhiteSpace(draft.Text);
-        draft.IsEnabled = !writing && (creating || live);
-        stop.IsVisible = live && Active; stop.IsEnabled = valid;
-        activate.IsVisible = view != null && !live; activate.IsEnabled = valid;
+        var images = ImagesForThread.Count;
+        send.IsEnabled = Valid && (creating || Live || TextOnly && images == 0) &&
+            (!string.IsNullOrWhiteSpace(draft.Text) || Live && images > 0);
+        draft.IsEnabled = !writing && (creating || selected != "");
+        stop.IsVisible = Live && Active; stop.IsEnabled = Valid;
+        activate.IsVisible = view != null && !Live && !Tools; activate.IsEnabled = Valid;
+        FilesAction.IsVisible = ForkAction.IsVisible = selected.Length > 0;
+        FilesAction.IsEnabled = ready && fresh && !busy && !writing; ForkAction.IsEnabled = Valid && !Active;
+        ModelAction.IsVisible = view != null; ModelAction.IsEnabled = Valid && (Tools || Live);
+        ImageAction.IsVisible = selected.Length > 0 && !Tools; ImageAction.IsEnabled = Valid && Live && images < 5;
+        ProjectAction.IsVisible = creating; ProjectAction.IsEnabled = Valid;
         reconcile.IsVisible = stored?.Pending != null; reconcile.IsEnabled = !writing && !busy;
         threads.IsEnabled = !writing; create.IsEnabled = ready && !busy && !writing;
         manual.IsEnabled = !busy && !writing;
@@ -144,7 +162,11 @@ internal sealed partial class Workspace : Window
         selectionVersion++; selected = id; creating = newChat; view = null; fresh = newChat && ready;
         messageSignature = ""; messages.Children.Clear();
         title.Text = newChat ? "新会话" : entries.FirstOrDefault(e => e.Id == id)?.Name ?? "随行";
-        note.Text = newChat ? "将在 Windows 的默认工作目录创建会话。" : "正在读取会话…";
+        pendingModel = null;
+        note.Text = newChat ? "创建位置：" + ProjectLabel : "正在读取会话…";
+        if (!newChat && Guid.TryParseExact(id,"D",out _) && cache?.Read(id) is { } cached && cached.Str("threadId") == id)
+        { view = cached; Render(cached); note.Text = "上次同步的聊天 · 等待更新"; }
+        UpdateImages(); SaveNavigation();
         draft.Text = drafts.GetValueOrDefault(newChat ? "new" : id, ""); Controls();
     }
     void Populate()
@@ -164,17 +186,28 @@ internal sealed partial class Workspace : Window
             threads.SelectedItem = list.FirstOrDefault(e => e.Id == selected);
         } finally { rebuilding = false; }
     }
+    JsonNode? lastCatalog;
+    Entry AsEntry(JsonNode t) => new(t.Str("id"),t.Str("title") is { Length:>0 } name ? name : "未命名会话",
+        projectNames.GetValueOrDefault(t.Str("projectId")) ?? t.Str("cwd"));
+    void SaveNavigation()
+    {
+        if (cache == null) return;
+        WriteCache("navigation",new() { ["selected"] = selected, ["threads"] = new JsonArray(entries.Take(200).Select(e =>
+            (JsonNode)new JsonObject { ["id"] = e.Id, ["title"] = e.Name, ["cwd"] = e.Project }).ToArray()) });
+    }
     void Catalog(JsonNode n)
     {
+        lastCatalog = n; NotifyCatalog(n);
         var list = n.Rows("threads").Where(t => Guid.TryParse(t.Str("id"), out _))
-            .Select(t => new Entry(t.Str("id"), t.Str("title") is {Length:>0} s ? s : "未命名会话", t.Str("cwd"))).ToList();
+            .Select(AsEntry).Select(e => historyEntries.TryGetValue(e.Id,out var indexed) && indexed.Project != "" ?
+                e with { Project = indexed.Project } : e).Concat(historyEntries.Values).DistinctBy(e => e.Id).ToList();
         var signature = string.Join("\n", list.Select(e => e.Id + e.Name + e.Project));
         if (signature == catalogSignature) return;
-        entries = list; catalogSignature = signature; Populate();
+        entries = list; catalogSignature = signature; Populate(); SaveNavigation();
     }
     void Render(JsonNode snap)
     {
-        var rendered = snap["messages"]?.ToJsonString() ?? "";
+        var rendered = string.Concat(snap["messages"]?.ToJsonString(), snap["requests"]?.ToJsonString(), Live, Tools, snap.Str("instanceId"));
         if (rendered == messageSignature) return;
         bool bottom = messages.Children.Count == 0 || scroll.Offset.Y + scroll.Viewport.Height >= scroll.Extent.Height - 75;
         var previous = scroll.Offset;
@@ -188,8 +221,10 @@ internal sealed partial class Workspace : Window
             if (kind == "fileChange" && txt.Length == 0) txt = string.Join("\n", m.Rows("changes").Select(c => c.Str("path")));
             if (txt.Length == 0 && m.Rows("images").Any()) txt = "［图片］";
             if (txt.Length == 0) continue;
-            messages.Children.Add(MessageView(kind, name, txt, user));
+            messages.Children.Add(MessageView(kind, name, txt, user, m.Str("id")));
+            MessageActions(m,user);
         }
+        foreach (var request in snap.Rows("requests")) RequestAction(request);
         Dispatcher.UIThread.Post(() => { if (bottom) scroll.ScrollToEnd(); else scroll.Offset = previous; }, DispatcherPriority.Loaded);
     }
 }

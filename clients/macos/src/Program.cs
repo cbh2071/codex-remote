@@ -9,6 +9,8 @@ internal class Program
     [STAThread]
     public static int Main(string[] args)
     {
+        if (args is ["--self-test"]) return Diagnostics.SelfTest();
+        if (args is ["--tailnet-check"]) return Diagnostics.TailnetCheck().GetAwaiter().GetResult();
         if (args.Length == 2 && args[0] == "--bridge-check")
             return Diagnostics.ReadOnly(args[1]).GetAwaiter().GetResult();
         using var singleton = new Mutex(true, "org.suixing.mac.desktop.instance", out var first);

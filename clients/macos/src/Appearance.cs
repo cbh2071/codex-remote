@@ -71,16 +71,15 @@ internal sealed partial class Workspace
     }
     void UpdateAppearance()
     {
-        var device = stored?.Host.Name ?? "配对电脑";
+        var device = stored?.Host.Name ?? "连接电脑";
         if (deviceCaption != device) { SetGlyph(connect, Computer, device, true); deviceCaption = device; }
-        var label = creating ? "创建并发送" : Active ? "追加消息" : "发送";
+        var label = creating ? "创建并发送" : Active && Live ? "引导本轮" : Tools ? "发送后续消息" : "发送";
         AutomationProperties.SetName(send, label); ToolTip.SetTip(send, label + "  ⌘↩");
-        var model = view.Str("model");
-        ModelLabel.Text = model.Length > 0 ? string.Join("  ·  ", new[] { model, view.Str("effort") }.Where(x => x.Length > 0)) :
-            stored != null ? "Windows 工作区" : "";
+        var model = pendingModel?.Str("model") ?? view.Str("model");
+        ModelLabel.Text = model.Length > 0 ? string.Join("  ·  ", new[] { model, pendingModel?.Str("effort") ?? view.Str("effort") }.Where(x => x.Length > 0)) : "选择模型";
         Welcome.IsVisible = selected.Length == 0;
         WelcomeTitle.Text = creating ? "想从哪里开始？" : stored == null ? "连接你的工作电脑" : "继续你的工作";
-        var action = stored == null ? "配对电脑" : ready ? "新建会话" : "重新连接";
+        var action = stored == null ? "连接电脑" : ready ? "新建会话" : "重新连接";
         if (welcomeCaption != action) { SetGlyph(WelcomeAction, stored == null ? Computer : ready ? Pencil : Refresh, action, true); welcomeCaption = action; }
         WelcomeAction.IsVisible = !creating; WelcomeAction.IsEnabled = !writing && !busy;
     }
@@ -91,14 +90,14 @@ internal sealed partial class Workspace
         var panel = new Border { Child = content, Padding = padding, CornerRadius = new CornerRadius(radius) };
         panel.Bind(Border.BackgroundProperty, this.GetResourceObservable(key)); return panel;
     }
-    Control MessageView(string kind, string name, string text, bool user)
+    Control MessageView(string kind, string name, string text, bool user, string messageId)
     {
         if (user)
         {
             var bubble = Surface(Plain(text), "Bubble", new Thickness(15,9), 16);
             bubble.HorizontalAlignment = HorizontalAlignment.Right; bubble.MaxWidth = 550; return bubble;
         }
-        if (kind == "agentMessage") return Prose(text);
+        if (kind == "agentMessage") return Prose(text,messageId);
         if (kind == "error") return Prose("**执行出错**\n\n" + text);
         var detail = Plain(text, 13);
         if (kind is "commandExecution" or "diff" or "fileChange") detail.FontFamily = Mono;
@@ -115,8 +114,8 @@ internal sealed partial class Workspace
         disclosure.Click += (_,_) => { details.IsVisible = !details.IsVisible; caret.Text = details.IsVisible ? "⌄" : "›"; };
         return new StackPanel { Spacing = 4, Children = { disclosure, details } };
     }
-    static readonly Regex Spans = new(@"(\*\*(.+?)\*\*|`([^`\n]+)`)", RegexOptions.CultureInvariant);
-    SelectableTextBlock Formatted(string value, bool heading = false)
+    static readonly Regex Spans = new(@"\*\*(.+?)\*\*|`([^`\n]+)`|\[([^\]\n]+)\]\((?:<([^>\n]+)>|((?:[^()\n]|\([^()\n]*\))+))\)", RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(200));
+    SelectableTextBlock Formatted(string value, bool heading = false, string? messageId = null)
     {
         var line = Plain("", heading ? 18 : 15);
         if (heading) line.FontWeight = FontWeight.SemiBold;
@@ -124,15 +123,26 @@ internal sealed partial class Workspace
         foreach (Match hit in Spans.Matches(value))
         {
             if (hit.Index > pos) line.Inlines!.Add(new Run(value[pos..hit.Index]));
-            var strong = hit.Groups[2].Success;
-            var run = new Run(hit.Groups[strong ? 2 : 3].Value);
-            if (strong) run.FontWeight = FontWeight.SemiBold; else run.FontFamily = Mono;
-            line.Inlines!.Add(run); pos = hit.Index + hit.Length;
+            if (hit.Groups[3].Success && messageId != null)
+            {
+                var link = hit.Groups[4].Success ? hit.Groups[4].Value : hit.Groups[5].Value;
+                var button = new Button { Content = hit.Groups[3].Value, Padding = new Thickness(1,0) };
+                button.Classes.Add("flat"); ToolTip.SetTip(button,link);
+                button.Click += async (_,_) => await Do(() => OpenLink(messageId,link));
+                line.Inlines!.Add(new InlineUIContainer(button));
+            }
+            else
+            {
+                var run = new Run(hit.Groups[1].Success ? hit.Groups[1].Value : hit.Groups[2].Success ? hit.Groups[2].Value : hit.Value);
+                if (hit.Groups[1].Success) run.FontWeight = FontWeight.SemiBold; else if (hit.Groups[2].Success) run.FontFamily = Mono;
+                line.Inlines!.Add(run);
+            }
+            pos = hit.Index + hit.Length;
         }
         if (pos < value.Length) line.Inlines!.Add(new Run(value[pos..]));
         return line;
     }
-    Control Prose(string text)
+    Control Prose(string text,string? messageId = null)
     {
         var body = new StackPanel { Spacing = 8 };
         var buffer = new List<string>(); bool code = false; string language = "";
@@ -140,7 +150,7 @@ internal sealed partial class Workspace
         {
             if (buffer.Count == 0) return;
             string value = string.Join("\n", buffer); buffer.Clear();
-            if (!code) { body.Children.Add(Formatted(value)); return; }
+            if (!code) { body.Children.Add(Formatted(value,messageId:messageId)); return; }
             var lines = new StackPanel { Spacing = 8 };
             if (language.Length > 0) { var tag = Label(language, 11); tag.Classes.Add("muted"); lines.Children.Add(tag); }
             var source = Plain(value, 13); source.FontFamily = Mono; lines.Children.Add(source);
@@ -151,8 +161,8 @@ internal sealed partial class Workspace
             if (raw.StartsWith("```")) { Flush(); code = !code; language = code ? raw[3..].Trim() : ""; }
             else if (code) buffer.Add(raw);
             else if (string.IsNullOrWhiteSpace(raw)) Flush();
-            else if (Regex.IsMatch(raw, @"^#{1,6} ")) { Flush(); body.Children.Add(Formatted(raw.TrimStart('#').TrimStart(), true)); }
-            else if (raw.StartsWith("- ") || raw.StartsWith("* ")) { Flush(); body.Children.Add(Formatted("•  " + raw[2..])); }
+            else if (Regex.IsMatch(raw, @"^#{1,6} ")) { Flush(); body.Children.Add(Formatted(raw.TrimStart('#').TrimStart(), true,messageId)); }
+            else if (raw.StartsWith("- ") || raw.StartsWith("* ")) { Flush(); body.Children.Add(Formatted("•  " + raw[2..],messageId:messageId)); }
             else buffer.Add(raw);
         }
         Flush(); return body;

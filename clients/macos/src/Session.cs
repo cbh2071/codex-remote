@@ -1,174 +1,179 @@
-using Avalonia;
-using Avalonia.Controls;
-using Avalonia.Layout;
 using System.Text.Json.Nodes;
 
 namespace Suixing;
 
 internal sealed partial class Workspace
 {
-    void Attach(Saved s)
+    readonly Dictionary<string, Entry> historyEntries = new();
+    readonly Dictionary<string,string> projectNames = new();
+    long readSerial, indexSerial;
+    bool Live => view != null && view["live"]?.GetValue<bool>() != false && !Tools;
+    bool Tools => view.Flag("desktopTools");
+    bool TextOnly => Tools && view.Flag("canSendText");
+    string SendKind => creating ? "create" : Live && Active ? "steer" : "send";
+    bool Valid => ready && fresh && !busy && !writing && stored?.Pending == null;
+    record Target(Bridge Client, string Instance, string Thread, long Selection, string Turn, bool DesktopTools);
+    Target Here() => new(api ?? throw new IOException("电脑未连接"), instance, selected, selectionVersion, view.Str("activeTurnId"), Tools);
+    void Check(Target target, bool turn = false)
     {
-        events?.Cancel(); coalesce.Stop(); api?.Dispose();
-        api = new(s.Host); stored = s; ready = fresh = false; instance = "";
-        Controls();
+        if (target.Client != api || instance != target.Instance || selectionVersion != target.Selection || target.Thread != selected ||
+            turn && (target.Turn != view.Str("activeTurnId") || target.DesktopTools != Tools))
+            throw new IOException("会话状态已变化，请重新选择。");
     }
-    async Task ConfigureHost()
+    void VerifyIdentity(JsonNode n, Bridge client, string expected)
     {
-        if (!OperatingSystem.IsMacOS()) throw new IOException("请在 macOS 上配对");
-        if (busy || writing) return;
-        busy = true; Controls();
-        try
-        {
-            if (stored != null)
-            {
-                if (stored.Pending != null) throw new IOException("请先核对上次操作，再移除电脑。");
-                if (!await Confirm("移除配对", $"从这台 Mac 移除 {stored.Host.Name}？可在 Windows 桥接中撤销此设备。", "移除")) return;
-                Keychain.Write(null); stored = null; events?.Cancel(); coalesce.Stop(); api?.Dispose(); api = null;
-                ready = fresh = false; entries.Clear(); drafts.Clear(); catalogSignature = ""; Populate();
-                Select("", false); draft.Text = ""; drafts.Clear(); title.Text = "随行";
-                note.Text = "点击「配对电脑」连接 Windows。"; return;
-            }
-            var field = new TextBox { Watermark = "粘贴 Windows 桥接的完整配对码", PasswordChar = '●' };
-            if (!await Dialog("配对电脑", "在 Windows 桥接点击「复制配对码」，粘贴到这里。随后在 Windows 确认这台 Mac。", "配对", field)) return;
-            var pair = PairCode.Parse(field.Text ?? ""); field.Text = "";
-            note.Text = "请在 Windows 桥接窗口确认配对…";
-            var host = await Bridge.Pair(pair);
-            var s = new Saved(host, null); Keychain.Write(s); Attach(s);
-        }
-        finally { busy = false; Controls(); }
-        await Sync();
-    }
-    Task<bool> Confirm(string caption, string text, string action) => Dialog(caption, text, action);
-    async Task<bool> Dialog(string caption, string text, string action, Control? field = null)
-    {
-        var dialog = new Window { Title = caption, Width = 430, SizeToContent = SizeToContent.Height,
-            CanResize = false, WindowStartupLocation = WindowStartupLocation.CenterOwner };
-        var ok = Btn(action); var cancel = Btn("取消");
-        var stack = new StackPanel { Margin = new Thickness(22), Spacing = 16 };
-        stack.Children.Add(Label(text)); if (field != null) stack.Children.Add(field);
-        var row = Row(cancel, ok); row.HorizontalAlignment = HorizontalAlignment.Right;
-        stack.Children.Add(row); dialog.Content = stack;
-        cancel.Click += (_,_) => dialog.Close(false); ok.Click += (_,_) => dialog.Close(true);
-        return await dialog.ShowDialog<bool>(this);
+        if (client != api || instance != expected || n.Str("instanceId") != expected || n.Str("hostId") != client.Host.HostId)
+            throw new IOException("电脑连接已变化，请刷新。");
     }
     async Task Sync()
     {
         var client = api;
         if (client == null || busy) return;
-        busy = true; ready = fresh = false; events?.Cancel(); coalesce.Stop(); Controls();
+        busy = true; ready = fresh = false; events?.Cancel(); retry.Stop(); coalesce.Stop(); Controls();
         try
         {
             var status = await client.Request("status", ct:lifetime.Token);
             if (status.Str("hostId") != client.Host.HostId || status["protocolVersion"]?.GetValue<int>() != 1 ||
-                !Guid.TryParse(status.Str("instanceId"), out _)) throw new IOException("桥接身份或接口版本不匹配");
+                !Guid.TryParseExact(status.Str("instanceId"), "D", out _)) throw new IOException("桥接身份或协议版本不匹配。");
+            if (instance != status.Str("instanceId")) { pendingModel = null; cursor = 0; historyEntries.Clear(); projectNames.Clear(); }
             instance = status.Str("instanceId");
             var list = await client.Request("threads", ct:lifetime.Token);
-            if (list.Str("instanceId") != instance || list.Str("hostId") != client.Host.HostId) throw new IOException("桥接已重启，请刷新。");
-            Catalog(list); ready = status.Flag("desktopConnected") && status.Flag("compatible");
-            note.Text = ready ? "已连接，选择左侧会话或创建新会话。" : "桌面尚未就绪。请检查 Windows 桥接，然后刷新。";
-            if (selected.Length > 0) await ReadHistory(); else fresh = ready;
+            VerifyIdentity(list,client,instance); Catalog(list);
+            ready = status.Flag("desktopConnected") && status.Flag("compatible");
+            note.Text = ready ? "已连接" : status.Str("error") is { Length: > 0 } e ? e : "等待 Windows 桌面就绪…";
+            if (selected.Length > 0 && ready) await ReadHistory(); else fresh = ready;
             if (manual.IsChecked != true)
             {
                 var watcher = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
                 events = watcher; _ = Watch(client, instance, watcher);
             }
+            if (ready) _ = Do(() => Index(client, instance, list));
         }
-        finally { busy = false; Controls(); }
+        finally { busy = false; if (!ready) ScheduleRetry(); Controls(); }
+    }
+    async Task Index(Bridge client, string start, JsonNode recent)
+    {
+        var serial = ++indexSerial;
+        var projects = await client.Request("projects", ct:lifetime.Token);
+        VerifyIdentity(projects, client, start); if (indexSerial != serial) return;
+        projectNames.Clear(); foreach (var p in projects.Rows("projects")) projectNames[p.Str("id")] = p.Str("path") is {Length:>0} path ? path : p.Str("name");
+        var index = new Dictionary<string,Entry>(); var seen = new HashSet<string>(); string next = "";
+        do
+        {
+            if (!seen.Add(next)) throw new IOException("桥接返回了重复的历史页。");
+            var page = await client.Request("thread-index" + (next == "" ? "" : "?cursor=" + Uri.EscapeDataString(next)), ct:lifetime.Token);
+            VerifyIdentity(page, client, start); if (indexSerial != serial) return;
+            foreach (var t in page["page"].Rows("threads"))
+                if (Guid.TryParseExact(t.Str("id"), "D", out _)) { var e = AsEntry(t); index[e.Id] = e; historyEntries[e.Id] = e; }
+            Catalog(lastCatalog ?? recent); next = page["page"].Str("nextCursor");
+        } while (next != "");
+        historyEntries.Clear(); foreach (var pair in index) historyEntries.Add(pair.Key,pair.Value);
+        Catalog(lastCatalog ?? recent); SaveNavigation();
+    }
+    long cursor;
+    void ScheduleRetry()
+    {
+        if (api != null && !suspended && manual.IsChecked != true && !lifetime.IsCancellationRequested) retry.Start();
     }
     async Task Watch(Bridge client, string start, CancellationTokenSource watcher)
     {
         var ct = watcher.Token;
-        long cursor = 0;
         try
         {
-            await client.Listen("", cursor, async n =>
+            await client.Listen(start, cursor, async n =>
             {
                 if (ct.IsCancellationRequested || api != client) return;
-                var type = n.Str("type");
                 if (n.Str("instanceId") != start) throw new IOException("Windows 桥接已重启");
-                if (type == "reset")
+                var type = n.Str("type");
+                if (type is "reset" or "catalogInvalidated")
                 {
-                    var list = await client.Request("threads", ct:ct);
-                    if (ct.IsCancellationRequested) return;
-                    if (list.Str("instanceId") != start || list.Str("hostId") != client.Host.HostId)
-                        throw new IOException("桥接身份已改变");
-                    Catalog(list);
-                    if (selected.Length > 0) await ReadHistory();
-                    return;
+                    var list = await client.Request("threads",ct:ct);
+                    ct.ThrowIfCancellationRequested(); VerifyIdentity(list,client,start); Catalog(list);
+                    if (type == "reset" && selected.Length > 0) await ReadHistory();
+                    if (type == "catalogInvalidated") _ = Do(() => Index(client,start,list));
                 }
-                if (type == "catalog" && n["data"] is JsonNode catalog)
+                else if (type == "catalog" && n["data"] is { } data)
                 {
-                    Catalog(catalog); ready = catalog.Flag("desktopConnected") && catalog.Flag("compatible"); Controls();
+                    bool wasReady = ready; ready = data.Flag("desktopConnected") && data.Flag("compatible"); Catalog(data);
+                    if (!ready) fresh = false;
+                    if (ready && selected != "" && (!wasReady || data.Flag("desktopTools")) && !coalesce.IsEnabled) coalesce.Start();
+                    if (ready && creating) fresh = true;
+                    Controls();
                 }
-                else if (type == "threadUpdated" && selected.Length > 0 && n["data"].Str("threadId") == selected && !coalesce.IsEnabled)
-                    coalesce.Start();
-                else if (type == "catalogInvalidated" && !busy)
-                {
-                    var list = await client.Request("threads", ct:ct);
-                    if (!ct.IsCancellationRequested && list.Str("instanceId") == start && list.Str("hostId") == client.Host.HostId) Catalog(list);
-                }
+                else if (type == "threadUpdated" && selected != "" && n["data"].Str("threadId") == selected && !coalesce.IsEnabled) coalesce.Start();
+                if (n["sequence"]?.GetValue<long>() is long seq) cursor = type == "reset" ? seq : Math.Max(cursor, seq);
             }, ct);
         }
         catch (Exception) when (ct.IsCancellationRequested) {}
-        catch (Exception ex)
+        catch (Exception) when (client == api)
         {
-            if (client == api && !ct.IsCancellationRequested)
-            {
-                ready = fresh = false; coalesce.Stop(); Controls();
-                note.Text = "实时连接已断开，请点「刷新」重新连接。" + ex.Message;
-            }
+            ready = fresh = false; Controls(); note.Text = "连接已断开，正在重连…"; ScheduleRetry();
         }
         finally { if (events == watcher) events = null; watcher.Dispose(); }
     }
-    long readSerial;
     async Task ReadHistory()
     {
-        var client = api; var id = selected; var target = selectionVersion; var serial = ++readSerial;
-        if (client == null || !Guid.TryParse(id, out _)) return;
+        if (api == null || !Guid.TryParseExact(selected,"D",out _)) return;
+        var target = Here(); var serial = ++readSerial;
         try
         {
-            var snap = await client.Request("threads/" + id, ct:lifetime.Token);
-            if (target != selectionVersion || client != api || serial != readSerial) return;
-            if (snap.Str("instanceId") != instance || snap.Str("threadId") != id) throw new IOException("会话身份已变化，请刷新。");
+            var snap = await target.Client.Request("threads/" + selected + "?fresh=true", ct:lifetime.Token);
+            if (serial != readSerial || target.Selection != selectionVersion || target.Client != api || target.Instance != instance) return;
+            if (snap.Str("threadId") != selected || snap.Str("instanceId") != instance) throw new IOException("会话身份不匹配。");
             view = snap; fresh = ready; Render(snap);
-            note.Text = !ready ? "连接已中断，请刷新。" : snap["live"]?.GetValue<bool>() == false ? "历史会话 · 在 Windows 打开后可以继续。" :
-                snap.Rows("requests").Any() ? "此轮需要审批或补充信息，请在 Windows 处理。" :
-                string.Join("  ·  ", new[]{ Active ? "正在运行" : "就绪",
-                    snap.Flag("hasOlder") ? "显示部分历史" : "" }.Where(v => v.Length > 0));
+            if (snap is JsonObject obj) WriteCache(selected,obj);
+            note.Text = view.Rows("requests").Any() ? "有待处理的请求" : TextOnly ? "桌面文字模式 · 可发送后续消息" :
+                !Live ? "历史会话" : Active ? "正在运行 · 可发送引导或中断" : "就绪";
         }
-        catch when (target == selectionVersion && serial == readSerial) { fresh = false; throw; }
+        catch when (target.Selection == selectionVersion && serial == readSerial) { fresh = false; throw; }
         finally { Controls(); }
     }
     void Remember(string? id)
     {
-        var next = stored! with { Pending = id }; Keychain.Write(next); stored = next; Controls();
+        var next = stored! with { Pending = id }; Persist(next); stored = next; Controls();
     }
-    async Task Execute(string kind)
+    async Task Execute(string kind, JsonObject? fields = null)
     {
-        if (api == null || stored == null || stored.Pending != null || !ready || !fresh || writing || busy) return;
-        if (kind is "send" or "steer" or "create" && !send.IsEnabled) return;
-        var id = Guid.NewGuid().ToString(); var client = api; var text = draft.Text?.Trim();
-        var body = new JsonObject { ["hostId"] = client.Host.HostId, ["instanceId"] = instance, ["operationId"] = id,
-            ["threadId"] = selected, ["turnId"] = view.Str("activeTurnId"), ["type"] = kind };
-        if (kind is "send" or "steer" or "create") body["text"] = text;
-        if (kind == "create") body["location"] = "default";
+        if (!Valid || api == null || stored == null) return;
+        var target = Here();
+        if (kind is "create" or "steer" or "send" && !send.IsEnabled) return;
+        if ((kind is "decision" or "answer" or "edit" or "model" or "interrupt" or "steer") && !Live) return;
+        var body = fields ?? new JsonObject(); var id = Guid.NewGuid().ToString();
+        body["operationId"] = id; body["type"] = kind; body["hostId"] = api.Host.HostId;
+        body["instanceId"] = instance; body["threadId"] = selected; body["turnId"] = target.Turn;
+        if (kind is "create" or "send" or "steer") body["text"] = draft.Text?.Trim() ?? "";
+        if (kind == "create") { body["location"] = draftProject == "" ? "default" : "project"; body["projectId"] = draftProject; body["title"] = draftTitle; }
+        if (kind == "send" && Tools)
+        {
+            body["latestTurnId"] = view.Str("latestTurnId");
+            if (pendingModel != null) foreach (var key in new[]{"model","effort","expectedProvider"}) body[key] = pendingModel.Str(key);
+        }
         writing = true; Controls();
         try
         {
+            if (kind is "send" or "steer" && ImagesForThread.Count > 0)
+                body["imageIds"] = await UploadImages(target);
+            Check(target,true);
+            if (!ready || !fresh || stored.Pending != null) throw new IOException("会话尚未同步，请刷新。");
             Remember(id);
-            var result = await client.Request("operations", body, lifetime.Token);
+            var result = await api.Request("operations", body, lifetime.Token);
             var state = result.Str("status");
             if (state is not ("accepted" or "rejected")) throw new IOException("操作结果未确认，请核对。");
             Remember(null);
             if (state == "rejected") throw new IOException(result["result"].Str("error"));
-            if (kind is "send" or "steer" or "create") draft.Text = "";
-            if (kind == "create")
+            if (kind == "model" && !result["result"].Flag("applied")) throw new IOException("电脑模型已变化，请刷新后重选。");
+            if (kind is "create" or "steer" or "send")
+            {
+                pendingModel = null; draft.Text = ""; draftImages.Remove(selected); UpdateImages(); SaveDrafts();
+            }
+            if (kind is "create" or "fork")
             {
                 var newId = result["result"].Str("threadId");
-                if (Guid.TryParse(newId, out _)) Select(newId, false);
+                bool canOpen = Guid.TryParseExact(newId,"D",out _) && (kind != "fork" ||
+                    result["result"].Str("status") == "created" && result["result"]?["synchronization"].Str("status") == "complete");
+                if (canOpen) Select(newId,false);
                 await Sync();
-                if (!Guid.TryParse(newId, out _)) note.Text = "已提交创建，请在目录中查看；不会再次发送首条消息。";
+                if (!canOpen) note.Text = "电脑已接收，请在会话列表核对进度。";
             }
             else await ReadHistory();
         }
@@ -181,15 +186,11 @@ internal sealed partial class Workspace
         try
         {
             string message;
-            try
-            {
-                var result = await api.Request("operations/" + id);
-                var state = result.Str("status");
-                message = state switch { "accepted" => "桥接已接受这次操作。", "rejected" => "桥接已拒绝。" + result["result"].Str("error"),
-                    _ => "桥接仍未确认这次操作。请先检查 Windows 上的会话。" };
-            } catch { message = "未能查到操作结果。请先检查 Windows 上的会话。"; }
-            if (await Confirm("核对操作", message + "\n确认已核对后可以继续，原指令不会自动重发。", "我已核对")) Remember(null);
-        } finally { writing = false; Controls(); }
+            try { var r = await api.Request("operations/" + id); message = r.Str("status") switch {
+                "accepted" => "桥接已接受这次操作。", "rejected" => "桥接已拒绝。" + r["result"].Str("error"), _ => "桥接仍未确认结果。" }; }
+            catch { message = "未查到操作结果，请先检查 Windows 会话。"; }
+            if (await Confirm("核对操作", message + "\n操作号 " + id, "我已核对")) Remember(null);
+        }
+        finally { writing = false; Controls(); }
     }
 }
-

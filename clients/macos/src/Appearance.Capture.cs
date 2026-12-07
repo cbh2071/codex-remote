@@ -22,7 +22,7 @@ internal sealed partial class Workspace
         view = new JsonObject { ["model"] = "gpt-5.4", ["effort"] = "high", ["messages"] = new JsonArray(
             new JsonObject { ["kind"] = "user", ["text"] = "帮我梳理一下这个项目，Mac 客户端从哪里启动？" },
             new JsonObject { ["kind"] = "commandExecution", ["command"] = "ls src", ["output"] = "Program.cs   Workspace.cs   Session.cs" },
-            new JsonObject { ["kind"] = "agentMessage", ["text"] = "入口在 **Program.cs**。应用启动后会打开工作窗口，并从钥匙串读取上次配对的电脑。\n\n### 从源码启动\n在仓库根目录执行下面的命令。\n\n```sh\ndotnet run --project src\n```\n\n首次启动时，点击侧栏底部的「配对电脑」，粘贴 Windows 桥接生成的配对码。" }) };
+            new JsonObject { ["kind"] = "agentMessage", ["text"] = "入口在 [Program.cs](src/Program.cs)。应用会从钥匙串读取上次连接的电脑。\n\n### 运行协议自检\n```sh\ndotnet run --project src -- --self-test\n```\n\n首次使用时，点左侧「连接电脑」，选择「查找我的 Tailscale 电脑」。" }) };
         note.Text = "就绪"; fresh = true; Render(view); Controls();
         foreach (var (theme, file) in new[] { (ThemeVariant.Light, "light"), (ThemeVariant.Dark, "dark") })
         {

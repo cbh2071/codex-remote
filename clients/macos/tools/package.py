@@ -13,6 +13,42 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+TAILSCALE_REV = "da5e102031f151a30e3534766ac23a903cc6f79d"
+
+
+def embedded_tailnet(temp, mac, rid, licenses):
+    source = temp / "libtailscale"
+    subprocess.run(["git", "init", "-q", str(source)], check=True)
+    subprocess.run(["git", "fetch", "-q", "--depth=1", "https://github.com/tailscale/libtailscale.git",
+                    TAILSCALE_REV], cwd=source, check=True)
+    subprocess.run(["git", "checkout", "-q", "--detach", "FETCH_HEAD"], cwd=source, check=True)
+    if subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip() != TAILSCALE_REV:
+        raise RuntimeError("Unexpected libtailscale revision")
+    arm = rid == "osx-arm64"
+    arch = "arm64" if arm else "x86_64"
+    flags = "-arch " + arch + " -mmacosx-version-min=15.0"
+    env = dict(os.environ, CGO_ENABLED="1", GOOS="darwin", GOARCH="arm64" if arm else "amd64",
+               CC="clang", CGO_CFLAGS=flags, CGO_LDFLAGS=flags, MACOSX_DEPLOYMENT_TARGET="15.0")
+    lib = mac / "libtailscale.dylib"
+    subprocess.run(["go", "build", "-mod=readonly", "-trimpath", "-buildmode=c-shared",
+                    "-ldflags=-s -w", "-o", str(lib), "."], cwd=source, env=env, check=True)
+    lib.with_suffix(".h").unlink(missing_ok=True)
+    subprocess.run(["lipo", "-verify_arch", arch, str(lib)], check=True)
+    deps = subprocess.check_output(["go", "list", "-deps", "-f",
+                                   "{{with .Module}}{{.Path}}\t{{.Dir}}{{end}}", "."],
+                                  cwd=source, env=env, text=True)
+    modules = sorted(set(line for line in deps.splitlines() if "\t" in line))
+    for line in modules:
+        name, directory = line.split("\t")
+        dest = licenses / "go" / name
+        src = Path(directory)
+        notices_found = [p for p in src.iterdir() if p.is_file() and
+                         p.name.lower().startswith(("license", "licence", "notice", "copying", "copyright", "authors", "patents"))]
+        dest.mkdir(parents=True, exist_ok=True)
+        for notice in notices_found:
+            shutil.copy2(notice, dest / notice.name)
+    shutil.copy2(Path(subprocess.check_output(["go", "env", "GOROOT"], cwd=source, env=env, text=True).strip()) / "LICENSE",
+                 licenses / "go" / "Go-LICENSE")
 
 
 def notices(executable_dir, destination, assets):
@@ -46,6 +82,8 @@ def notices(executable_dir, destination, assets):
 
 
 def build(rid):
+    if sys.platform != "darwin":
+        raise RuntimeError("Build the Mac bundle on macOS with Xcode Command Line Tools and Go installed.")
     dist = ROOT / "dist"
     dist.mkdir(exist_ok=True)
     project = ROOT / "src" / "Suixing.csproj"
@@ -61,11 +99,13 @@ def build(rid):
         (mac / "Suixing").chmod(0o755)
         info = dict(CFBundleName="Suixing", CFBundleDisplayName="随行", CFBundleExecutable="Suixing",
                     CFBundleIdentifier="org.suixing.mac", CFBundlePackageType="APPL",
-                    CFBundleVersion="3", CFBundleShortVersionString="0.2.0", NSHighResolutionCapable=True,
+                    CFBundleVersion="4", CFBundleShortVersionString=ET.parse(project).findtext(".//Version"),
+                    LSMinimumSystemVersion="15.0", NSHighResolutionCapable=True,
                     NSLocalNetworkUsageDescription="随行通过局域网连接你已配对的 Windows 电脑。")
         (contents / "Info.plist").write_bytes(plistlib.dumps(info))
         resources = contents / "Resources"
         notices(mac, resources / "licenses", json.loads((ROOT / "src/obj/project.assets.json").read_text("utf-8-sig")))
+        embedded_tailnet(Path(temp), mac, rid, resources / "licenses")
         for name in ["LICENSE", "README.md", "THIRD-PARTY.md"]:
             shutil.copy2(ROOT / name, resources / name)
         output = dist / rid

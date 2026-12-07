@@ -15,7 +15,7 @@ internal static class Fields
     public static IEnumerable<JsonNode> Rows(this JsonNode? n, string key) =>
         (n?[key] as JsonArray ?? []).OfType<JsonNode>();
 }
-internal sealed record Host(string HostId, string Name, string Url, string Fingerprint, string Token);
+internal sealed record Host(string HostId, string Name, string Url, string Fingerprint, string Token, string? PeerId = null);
 internal sealed record PairCode(Host Host, string Secret)
 {
     public static PairCode Parse(string input)
@@ -46,10 +46,12 @@ internal sealed class Bridge : IDisposable
 {
     public Host Host { get; }
     readonly HttpClient http;
-    public Bridge(Host host)
+    readonly IWebProxy? proxy;
+    public Bridge(Host host, IWebProxy? proxy = null)
     {
         Host = host;
-        var handler = new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false, UseCookies = false };
+        this.proxy = proxy;
+        var handler = new HttpClientHandler { AllowAutoRedirect = false, UseProxy = proxy != null, Proxy = proxy, UseCookies = false };
         handler.ServerCertificateCustomValidationCallback = (_, cert, _, _) => Matches(cert);
         http = new(handler) { BaseAddress = new Uri(host.Url + "/api/v1/"), Timeout = TimeSpan.FromSeconds(70),
             MaxResponseContentBufferSize = 32 * 1024 * 1024 };
@@ -71,9 +73,20 @@ internal sealed class Bridge : IDisposable
         if (!reply.IsSuccessStatusCode) throw new IOException(data.Str("error") is { Length: > 0 } message ? message : $"桥接返回 {(int)reply.StatusCode}");
         return data ?? throw new IOException("桥接响应为空");
     }
-    public static async Task<Host> Pair(PairCode code)
+    internal async Task<byte[]> Image(string thread, string instance, string id, byte[]? upload, CancellationToken ct)
     {
-        using var client = new Bridge(code.Host);
+        if (!Guid.TryParseExact(thread, "D", out _) || !Guid.TryParseExact(instance, "D", out _) ||
+            !(Guid.TryParseExact(id,"D",out _) || PairCode.Hex64(id))) throw new IOException("图片标识无效。");
+        var path = $"threads/{thread}/images/{id}?hostId={Host.HostId}&instanceId={instance}";
+        using var req = new HttpRequestMessage(upload == null ? HttpMethod.Get : HttpMethod.Post, path);
+        if (upload != null) req.Content = new ByteArrayContent(upload);
+        using var res = await http.SendAsync(req, ct);
+        if (!res.IsSuccessStatusCode) throw new IOException(JsonNode.Parse(await res.Content.ReadAsStringAsync(ct)).Str("error"));
+        return upload == null ? await res.Content.ReadAsByteArrayAsync(ct) : [];
+    }
+    public static async Task<Host> Pair(PairCode code, IWebProxy? proxy = null)
+    {
+        using var client = new Bridge(code.Host, proxy);
         var reply = await client.Request("pair", new() { ["hostId"] = code.Host.HostId, ["secret"] = code.Secret,
             ["deviceName"] = "随行 Mac" });
         if (reply.Str("hostId") != code.Host.HostId || !PairCode.Hex64(reply.Str("token")))
@@ -83,7 +96,7 @@ internal sealed class Bridge : IDisposable
     public async Task Listen(string instance, long after, Func<JsonNode,Task> receive, CancellationToken ct)
     {
         using var socket = new ClientWebSocket();
-        socket.Options.Proxy = null;
+        socket.Options.Proxy = proxy;
         socket.Options.RemoteCertificateValidationCallback = (_, cert, _, _) => Matches(cert);
         socket.Options.SetRequestHeader("Authorization", "Bearer " + Host.Token);
         var url = new UriBuilder(Host.Url) { Scheme = "wss", Path = "/api/v1/events",

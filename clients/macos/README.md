@@ -1,29 +1,28 @@
 # 随行 Mac 客户端
 
-从 Mac 连接已有的 Windows「Codex 随行」桥接，在自己的电脑上继续原有 Codex 会话。默认使用省流模式。只有打开会话、点刷新或执行操作时才读取数据。局域网可直接配对，异地可使用两端已连通的 Tailscale 私网。
+从 macOS 15 或以上版本连接 Windows「Codex 随行」桥接，继续已有会话。Apple 芯片使用 `Suixing-osx-arm64.zip`，Intel 芯片使用 `Suixing-osx-x64.zip`。从[本项目 Releases](https://github.com/cbh2071/codex-remote/releases) 下载带 `macos-v` 标签的安装包，解压后打开 `Suixing.app`。安装包采用临时签名，未经 Apple 公证。
 
 ## 使用
 
-1. 在被控 Windows 电脑上启动 Codex 和[随行桥接](../../windows/)。在桥接窗口选择局域网或 Tailscale，点「复制配对码」。
-2. 在 Mac 控制端解压 `Suixing-osx-arm64.zip`（Apple 芯片）或 `Suixing-osx-x64.zip`（Intel 芯片），打开 `Suixing.app`。包内包含 .NET 运行时。安装包采用临时签名，未经 Apple 公证。若系统不允许启动，可使用下方源码构建方式。
-3. 在 Mac 点「配对电脑」，粘贴完整配对码，再到 Windows 确认。配对凭据存入 macOS 钥匙串。
-4. 在侧栏选择会话，可以查看历史、发送消息（⌘↩）、追加消息或中断当前轮次。只读历史可点「在 Windows 打开」继续。新会话使用 Windows 桌面的默认工作目录。
-5. 点击侧栏底部的连接设置，取消「省流模式 · 仅手动刷新」会开启实时事件。客户端复用一条连接，合并当前会话的更新通知再读取历史。桥接会定期推送目录，较长会话刷新时仍会下载历史快照。断线后点「刷新」重连。
+1. 在 Windows 登录个人 Tailscale 账号、启动 Codex 和[随行桥接](../../windows/)，选 Tailscale 网络，开启「允许我的 Tailscale 设备免扫码连接」。这一步可以在出门前完成。
+2. 在 Mac 点「连接电脑」→「查找我的 Tailscale 电脑」，首次按提示用同一账号登录，选中在线的 Windows 电脑。内置节点只为随行建立连接，可与系统 VPN 并用。桥接使用 TCP 48761，两端需要有相应的 Tailscale 访问权限。
+3. 通过局域网连接时可选「使用配对码」，在 Windows 确认。已配对电脑保存在 Mac 钥匙串，在左下角切换。升级旧版会保留配对和待核对操作。
+4. 按项目展开历史会话。⌘K 搜索、⌘B 收起侧栏、⌘N 新建、⌘↩ 发送。新会话可以选择项目和标题。项目侧栏可打开文件、侧边聊天和子智能体，消息中的项目文件链接也可打开。
+5. 点击输入框下方模型名选择电脑提供的模型和思考强度。实时会话支持图片、引导、中断、编辑后重新生成、批准或拒绝请求、回答问题，以及在桥接支持时 Fork。桌面文字模式可以更改下一条消息的模型、发送后续文字或把旧消息编辑成新消息。
+6. 连接设置可选浅色、深色或系统主题。实时模式会合并刷新并自动重连。也可选择仅手动刷新，或开启窗口后台关注提醒。关闭应用即结束关注。设置里的「检查 Mac 更新」只下载本仓库对应架构的 Mac 版，并校验 GitHub 发布资产的 SHA-256。用解压后的应用替换旧版即可。
 
-按项目浏览会话。使用 ⌘K 搜索、⌘B 收起侧栏、⌘N 新建会话。消息支持标题、加粗、代码块和折叠的命令输出。
-
-一次配对一台电脑。审批和补充输入请在 Windows 处理。图片、项目文件预览、切换模型和项目目录选择尚未实现。操作结果未确认时，客户端会记住原操作编号，重启后可查询和人工核对。
+每台电脑单独保存草稿、最近的会话内容和选择。缓存由钥匙串中的密钥加密。连接恢复后先核对会话再启用发送。操作结果未确认时，请点「核对上次操作」查看桥接记录。
 
 ## 从源码构建
 
-在 Mac 上安装 .NET 10 SDK 和 Python 3.9 或以上，在 `clients/macos` 目录执行以下命令（Intel 使用 `osx-x64`）。
+在 Mac 上安装 .NET 10 SDK、Go 1.27.4、Xcode Command Line Tools 和 Python 3.9 或以上，在 `clients/macos` 目录执行以下命令（Intel 使用 `osx-x64`）。
 
 ```sh
 python3 tools/package.py osx-arm64
 open dist/osx-arm64/Suixing.app
 ```
 
-构建脚本在 macOS 上执行本机临时签名和签名校验。开发者也可以用 `dotnet run --project src` 启动。GitHub Actions 的构建产物供下载测试。
+构建脚本从固定提交编译内置 Tailscale 并执行本机临时签名和签名校验。可运行 `dotnet run --project src -- --self-test` 检查协议约束，用 `dist/osx-arm64/Suixing.app/Contents/MacOS/Suixing --tailnet-check` 检查打包的内置节点。
 
 ## 免责声明
 
