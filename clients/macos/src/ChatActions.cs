@@ -24,7 +24,7 @@ internal sealed partial class Workspace
         OverviewAction.Click += async (_,_) => await Do(Overview);
         AttentionOnly.IsCheckedChanged += (_,_) => { Populate(); if(loaded) SavePreferences(); };
         ThemeMode.SelectionChanged += (_,_) => { ApplyTheme(); if (loaded) SavePreferences(); };
-        MonitorMode.IsCheckedChanged += (_,_) => { if (loaded) SavePreferences(); };
+        MonitorMode.IsCheckedChanged += (_,_) => { if (loaded) { SavePreferences(); MonitorOtherHosts(); } };
     }
     async Task<JsonNode> ThreadData(Target t,string path)
     {

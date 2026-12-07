@@ -42,10 +42,59 @@ internal sealed partial class Workspace
             if (status!="needsInput" && !(old is "active" or "needsInput" && status is "completed" or "failed" or "interrupted")) return;
             if (selected!=key || !IsActive) { unread[key]=turn; Populate(); SaveNavigation(); }
             if(IsActive || MonitorMode.IsChecked!=true || !OperatingSystem.IsMacOS()) return;
+            NotifyMac(status);
+    }
+    static void NotifyMac(string status)
+    {
             var info=new ProcessStartInfo("/usr/bin/osascript") { UseShellExecute=false };
             info.ArgumentList.Add("-e"); info.ArgumentList.Add(status=="needsInput" ?
                 "display notification \"有一个会话需要处理\" with title \"Codex 随行\"" : "display notification \"有一个任务已结束\" with title \"Codex 随行\"");
             using var p=Process.Start(info);
+    }
+    CancellationTokenSource? otherMonitors;
+    void MonitorOtherHosts()
+    {
+        otherMonitors?.Cancel();
+        if(!loaded || manual.IsChecked==true || MonitorMode.IsChecked!=true || stored==null) return;
+        var watcher=CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token); otherMonitors=watcher;
+        _=Run();
+        async Task Run()
+        {
+            try { await Task.WhenAll(devices.Hosts.Where(s=>s.Followed!=false && s.Host.HostId!=stored.Host.HostId)
+                .Select(s=>MonitorHost(s,watcher.Token))); }
+            catch(OperationCanceledException) when(watcher.IsCancellationRequested) {}
+            finally { if(otherMonitors==watcher) otherMonitors=null; watcher.Dispose(); }
+        }
+    }
+    async Task MonitorHost(Saved saved,CancellationToken ct)
+    {
+        var prior=new Dictionary<string,string>();
+        string instance=""; long sequence=0; int delay=1;
+        while(!ct.IsCancellationRequested)
+        {
+            try
+            {
+                using var bridge=new Bridge(saved.Host,saved.Host.PeerId==null ? null : network.Start());
+                var status=await bridge.Request("status",ct:ct);
+                if(status.Str("hostId")!=saved.Host.HostId || !Guid.TryParse(status.Str("instanceId"),out _)) throw new IOException("电脑身份不匹配");
+                if(status.Str("instanceId")!=instance){instance=status.Str("instanceId");prior.Clear();sequence=0;}
+                await bridge.Listen(instance,sequence,n=>{
+                    ct.ThrowIfCancellationRequested();
+                    if(n.Str("instanceId")!=instance) throw new IOException("桥接已重启");
+                    void Track(string id,string value)
+                    {
+                        if(value=="" || id=="") return;
+                        var old=prior.GetValueOrDefault(id); prior[id]=value;
+                        if(old!=null && old!=value && (value=="needsInput" || old is "active" or "needsInput" && value is "completed" or "failed" or "interrupted"))
+                            NotifyMac(value);
+                    }
+                    if(n.Str("type")=="catalog") foreach(var row in n["data"].Rows("threads")) Track(row.Str("id"),StatusOf(row));
+                    if(n.Str("type")=="threadUpdated") Track(n["data"].Str("threadId"),n["data"].Str("status"));
+                    sequence=n["sequence"]?.GetValue<long>() ?? sequence; delay=1; return Task.CompletedTask;
+                },ct);
+            }
+            catch(Exception) when(!ct.IsCancellationRequested) { await Task.Delay(TimeSpan.FromSeconds(delay),ct); delay=Math.Min(30,delay*2); }
+        }
     }
     static readonly HttpClient releases = new() { Timeout=TimeSpan.FromMinutes(5), DefaultRequestHeaders={ { "User-Agent","Suixing-Mac-Controller" } } };
     internal static (Version Version,JsonNode Asset)? MacRelease(JsonNode row,string assetName)

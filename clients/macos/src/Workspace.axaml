@@ -79,7 +79,7 @@
         </StackPanel>
       </Grid>
       <Grid Grid.Row="2" Margin="25,0,25,16" MaxWidth="780" RowDefinitions="Auto,Auto">
-        <Border Grid.Row="0" Background="{DynamicResource Paper}" CornerRadius="18" BorderBrush="{DynamicResource Edge}" BorderThickness="1" Padding="12,8,9,8" BoxShadow="0 2 7 0 #11000000">
+        <Border Grid.Row="0" Background="{DynamicResource Paper}" CornerRadius="18" BorderBrush="{DynamicResource Edge}" BorderThickness="1" Padding="12,8,9,8">
           <Grid RowDefinitions="Auto,Auto,Auto">
             <WrapPanel x:Name="Attachments"/>
             <TextBox Grid.Row="1" x:Name="DraftField" Classes="clean" Padding="4,5" Watermark="给 Codex 发消息…" AcceptsReturn="True" TextWrapping="Wrap" MaxLength="32000" MinHeight="48" MaxHeight="148"/>

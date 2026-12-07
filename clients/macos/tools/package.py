@@ -99,7 +99,7 @@ def build(rid):
         (mac / "Suixing").chmod(0o755)
         info = dict(CFBundleName="Suixing", CFBundleDisplayName="随行", CFBundleExecutable="Suixing",
                     CFBundleIdentifier="org.suixing.mac", CFBundlePackageType="APPL",
-                    CFBundleVersion="5", CFBundleShortVersionString=ET.parse(project).findtext(".//Version"),
+                    CFBundleVersion="6", CFBundleShortVersionString=ET.parse(project).findtext(".//Version"),
                     LSMinimumSystemVersion="15.0", NSHighResolutionCapable=True,
                     NSLocalNetworkUsageDescription="随行通过局域网连接你已配对的 Windows 电脑。",
                     NSCameraUsageDescription="使用相机扫描 Windows 随行桥接显示的配对二维码。")

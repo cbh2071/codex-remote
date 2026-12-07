@@ -18,7 +18,7 @@ internal sealed partial class Workspace
     }
     void Attach(Saved? s)
     {
-        SaveDrafts(); events?.Cancel(); retry.Stop(); coalesce.Stop(); api?.Dispose(); api = null;
+        SaveDrafts(); events?.Cancel(); otherMonitors?.Cancel(); retry.Stop(); coalesce.Stop(); api?.Dispose(); api = null;
         ready = fresh = false; instance = ""; readSerial++; selectionVersion++; indexSerial++; cursor = 0; lastCatalog = null; noticed.Clear(); unread.Clear();
         entries.Clear(); historyEntries.Clear(); projectNames.Clear(); collapsed.Clear(); catalogSignature = "";
         drafts.Clear(); draftImages.Clear(); forkReceipts.Clear(); pendingModel = null; draftProject = ""; draftTitle = "";
@@ -37,7 +37,7 @@ internal sealed partial class Workspace
         if(nav?["unread"] is System.Text.Json.Nodes.JsonObject badges) foreach(var pair in badges) unread[pair.Key]=pair.Value?.ToString() ?? "";
         if (nav != null) { Catalog(nav); var id = nav.Str("selected"); if (Guid.TryParseExact(id, "D", out _)) Select(id, false); }
         api = new(s.Host, s.Host.PeerId == null ? null : network.Start());
-        Controls();
+        MonitorOtherHosts(); Controls();
     }
     void SaveDrafts()
     {

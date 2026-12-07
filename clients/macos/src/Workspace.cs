@@ -69,7 +69,7 @@ internal sealed partial class Workspace : Window
         refresh.Click += async (_,_) => await Do(Sync);
         manual.IsCheckedChanged += async (_,_) => {
             if (!loaded) return;
-            SavePreferences();
+            SavePreferences(); MonitorOtherHosts();
             if (manual.IsChecked == true) { events?.Cancel(); coalesce.Stop(); retry.Stop(); }
             else if (api != null) await Do(Sync);
         };
@@ -105,7 +105,7 @@ internal sealed partial class Workspace : Window
             if (busy || writing || OwnedWindows.Count != 0) return;
             idle.Stop(); suspended = true; events?.Cancel(); retry.Stop(); coalesce.Stop(); fresh = false; Controls(); };
         Activated += async (_,_) => { idle.Stop(); if (suspended) { suspended = false; if (!busy && !writing) await Do(Sync); } };
-        Closed += (_,_) => { SaveDrafts(); idle.Stop(); retry.Stop(); coalesce.Stop(); lifetime.Cancel(); events?.Cancel(); api?.Dispose(); network.Dispose(); };
+        Closed += (_,_) => { SaveDrafts(); idle.Stop(); retry.Stop(); coalesce.Stop(); lifetime.Cancel(); otherMonitors?.Cancel(); events?.Cancel(); api?.Dispose(); network.Dispose(); };
         Opened += async (_,_) => await Do(async () => {
 #if DEBUG
             if (Environment.GetEnvironmentVariable("SUIXING_RENDER_DIR") is { Length: > 0 } directory)

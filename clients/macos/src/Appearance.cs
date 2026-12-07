@@ -126,7 +126,8 @@ internal sealed partial class Workspace
             if (hit.Groups[3].Success && messageId != null)
             {
                 var link = hit.Groups[4].Success ? hit.Groups[4].Value : hit.Groups[5].Value;
-                var button = new Button { Content = hit.Groups[3].Value, Padding = new Thickness(1,0) };
+                var linkText = new TextBlock { Text = hit.Groups[3].Value, TextDecorations = TextDecorations.Underline };
+                var button = new Button { Content = linkText, Padding = new Thickness(1,0), MinHeight=0 };
                 button.Classes.Add("flat"); ToolTip.SetTip(button,link);
                 button.Click += async (_,_) => await Do(() => OpenLink(messageId,link));
                 line.Inlines!.Add(new InlineUIContainer(button));
