@@ -10,6 +10,7 @@ namespace Suixing;
 internal sealed partial class Workspace
 {
     JsonObject? pendingModel;
+    readonly JsonObject forkReceipts = new();
     string draftProject = "", draftTitle = "";
     string ProjectLabel => draftProject == "" ? "Codex 默认目录" : projectNames.GetValueOrDefault(draftProject) ?? draftProject;
     void ConfigureFeatures()
@@ -70,6 +71,13 @@ internal sealed partial class Workspace
     }
     async Task Fork()
     {
+        if(forkReceipts.ContainsKey(selected))
+        {
+            var previous=forkReceipts[selected];
+            if(await Confirm("核对上次 Fork","电脑已接收上次 Fork。请在 Windows 核对工作树或会话。\n"+previous.Str("threadId"),"已核对，清除提示"))
+            { forkReceipts.Remove(selected); SaveDrafts(); }
+            return;
+        }
         var t = Here(); var data = await ThreadData(t,"fork-context");
         if (!data.Flag("canFork") || data.Str("activeTurnId") != "") throw new IOException(data.Str("reason") is {Length:>0} why ? why : "请等待任务结束。");
         var choices = new List<Choice> { new("same-directory","使用同一工作目录") };
@@ -186,7 +194,10 @@ internal sealed partial class Workspace
             await using var input=File.OpenRead(image.Path);
             if (input.Length is < 1 or > 10*1024*1024) throw new IOException("图片大小已变化，请重新选择。");
             byte[] bytes=new byte[input.Length]; await input.ReadExactlyAsync(bytes,lifetime.Token);
-            Check(t,true); await t.Client.Image(t.Thread,t.Instance,image.Id,bytes,lifetime.Token); ids.Add(image.Id);
+            var identity = System.Text.Encoding.UTF8.GetBytes($"{t.Client.Host.HostId}/{t.Instance}/{t.Thread}/{image.Id}");
+            var hash = System.Security.Cryptography.SHA256.HashData(identity);
+            var uploadId = new Guid(hash.AsSpan(0,16)).ToString();
+            Check(t,true); await t.Client.Image(t.Thread,t.Instance,uploadId,bytes,lifetime.Token); ids.Add(uploadId);
         }
         return ids;
     }

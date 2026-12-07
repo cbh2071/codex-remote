@@ -177,6 +177,7 @@ internal sealed partial class Workspace
                 var newId = result["result"].Str("threadId");
                 bool canOpen = Guid.TryParseExact(newId,"D",out _) && (kind != "fork" ||
                     result["result"].Str("status") == "created" && result["result"]?["synchronization"].Str("status") == "complete");
+                if (kind=="fork" && !canOpen) { forkReceipts[selected]=result["result"]?.DeepClone() ?? new JsonObject(); SaveDrafts(); }
                 if (canOpen) Select(newId,false);
                 await Sync();
                 if (!canOpen) note.Text = "电脑已接收，请在会话列表核对进度。";

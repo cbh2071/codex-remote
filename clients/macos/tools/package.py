@@ -33,7 +33,7 @@ def embedded_tailnet(temp, mac, rid, licenses):
     subprocess.run(["go", "build", "-mod=readonly", "-trimpath", "-buildmode=c-shared",
                     "-ldflags=-s -w", "-o", str(lib), "."], cwd=source, env=env, check=True)
     lib.with_suffix(".h").unlink(missing_ok=True)
-    subprocess.run(["lipo", "-verify_arch", arch, str(lib)], check=True)
+    subprocess.run(["lipo", str(lib), "-verify_arch", arch], check=True)
     deps = subprocess.check_output(["go", "list", "-deps", "-f",
                                    "{{with .Module}}{{.Path}}\t{{.Dir}}{{end}}", "."],
                                   cwd=source, env=env, text=True)

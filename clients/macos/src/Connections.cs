@@ -21,7 +21,7 @@ internal sealed partial class Workspace
         SaveDrafts(); events?.Cancel(); retry.Stop(); coalesce.Stop(); api?.Dispose(); api = null;
         ready = fresh = false; instance = ""; readSerial++; selectionVersion++; indexSerial++; cursor = 0; lastCatalog = null; noticed.Clear(); unread.Clear();
         entries.Clear(); historyEntries.Clear(); projectNames.Clear(); collapsed.Clear(); catalogSignature = "";
-        drafts.Clear(); draftImages.Clear(); pendingModel = null; draftProject = ""; draftTitle = "";
+        drafts.Clear(); draftImages.Clear(); forkReceipts.Clear(); pendingModel = null; draftProject = ""; draftTitle = "";
         selected = ""; creating = false; view = null; stored = null; cache = null; draft.Text = ""; UpdateImages();
         filter.Text = ""; messageSignature = ""; messages.Children.Clear(); Populate();
         if (s == null) { title.Text = "随行"; note.Text = "请选择要连接的电脑。"; Controls(); return; }
@@ -31,6 +31,8 @@ internal sealed partial class Workspace
         foreach (var d in savedDrafts?["text"] as System.Text.Json.Nodes.JsonObject ?? []) drafts[d.Key] = d.Value?.ToString() ?? "";
         draftProject = savedDrafts.Str("project"); draftTitle = savedDrafts.Str("title");
         RestoreImages(savedDrafts?["images"]);
+        if(savedDrafts?["forks"] is System.Text.Json.Nodes.JsonObject receipts)
+            foreach(var receipt in receipts) forkReceipts[receipt.Key]=receipt.Value?.DeepClone();
         var nav = cache.Read("navigation");
         if(nav?["unread"] is System.Text.Json.Nodes.JsonObject badges) foreach(var pair in badges) unread[pair.Key]=pair.Value?.ToString() ?? "";
         if (nav != null) { Catalog(nav); var id = nav.Str("selected"); if (Guid.TryParseExact(id, "D", out _)) Select(id, false); }
@@ -44,7 +46,7 @@ internal sealed partial class Workspace
         drafts[creating ? "new" : selected] = draft.Text ?? "";
         var data = new System.Text.Json.Nodes.JsonObject();
         foreach (var (id,text) in drafts.Where(d => d.Value.Length > 0)) data[id] = text;
-        WriteCache("drafts", new() { ["text"] = data, ["project"] = draftProject, ["title"] = draftTitle, ["images"] = ImageState() });
+        WriteCache("drafts", new() { ["text"] = data, ["project"] = draftProject, ["title"] = draftTitle, ["images"] = ImageState(),["forks"]=forkReceipts.DeepClone() });
     }
     void WriteCache(string id, System.Text.Json.Nodes.JsonObject data)
     {
