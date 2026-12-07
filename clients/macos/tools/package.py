@@ -99,13 +99,17 @@ def build(rid):
         (mac / "Suixing").chmod(0o755)
         info = dict(CFBundleName="Suixing", CFBundleDisplayName="随行", CFBundleExecutable="Suixing",
                     CFBundleIdentifier="org.suixing.mac", CFBundlePackageType="APPL",
-                    CFBundleVersion="4", CFBundleShortVersionString=ET.parse(project).findtext(".//Version"),
+                    CFBundleVersion="5", CFBundleShortVersionString=ET.parse(project).findtext(".//Version"),
                     LSMinimumSystemVersion="15.0", NSHighResolutionCapable=True,
-                    NSLocalNetworkUsageDescription="随行通过局域网连接你已配对的 Windows 电脑。")
+                    NSLocalNetworkUsageDescription="随行通过局域网连接你已配对的 Windows 电脑。",
+                    NSCameraUsageDescription="使用相机扫描 Windows 随行桥接显示的配对二维码。")
         (contents / "Info.plist").write_bytes(plistlib.dumps(info))
         resources = contents / "Resources"
         notices(mac, resources / "licenses", json.loads((ROOT / "src/obj/project.assets.json").read_text("utf-8-sig")))
         embedded_tailnet(Path(temp), mac, rid, resources / "licenses")
+        arch = "arm64" if rid == "osx-arm64" else "x86_64"
+        subprocess.run(["xcrun", "swiftc", "-O", "-target", arch + "-apple-macos15.0",
+                        str(ROOT / "tools" / "PairingQR.swift"), "-o", str(mac / "PairingQR")], check=True)
         for name in ["LICENSE", "README.md", "THIRD-PARTY.md"]:
             shutil.copy2(ROOT / name, resources / name)
         output = dist / rid
@@ -120,7 +124,7 @@ def build(rid):
                 if path.is_file():
                     entry = zipfile.ZipInfo.from_file(path, path.relative_to(app.parent))
                     entry.create_system = 3
-                    mode = 0o755 if path.name == "Suixing" or path.suffix == ".dylib" else 0o644
+                    mode = 0o755 if path.name in {"Suixing", "PairingQR"} or path.suffix == ".dylib" else 0o644
                     entry.external_attr = (stat.S_IFREG | mode) << 16
                     z.writestr(entry, path.read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
         os.replace(tempzip, archive)

@@ -38,7 +38,10 @@
           <Viewbox Width="15" Height="15" HorizontalAlignment="Left"><Path Stroke="{DynamicResource Quiet}" StrokeThickness="1.6" Data="M10,3 A7,7 0 1 0 10,17 A7,7 0 1 0 10,3 M15,15 L21,21"/></Viewbox>
           <TextBox Grid.Column="1" x:Name="FilterField" Classes="clean" Padding="2,5" Watermark="搜索会话"/>
         </Grid>
-        <TextBlock Grid.Row="2" Text="会话" Classes="muted" Margin="10,14,0,6"/>
+        <Grid Grid.Row="2" ColumnDefinitions="*,Auto" Margin="5,4,0,3">
+          <Button x:Name="OverviewAction" Classes="flat" Content="全部关注"/>
+          <CheckBox Grid.Column="1" x:Name="AttentionOnly" Content="待处理" ToolTip.Tip="只看运行中或需要处理的会话"/>
+        </Grid>
         <ListBox Grid.Row="3" x:Name="ThreadList" Background="Transparent" BorderThickness="0" Padding="0" ScrollViewer.HorizontalScrollBarVisibility="Disabled"/>
         <Grid Grid.Row="4" ColumnDefinitions="*,Auto" Margin="2,8,0,0">
           <Button Grid.Column="1" x:Name="OptionsAction" Classes="flat" ToolTip.Tip="连接设置">

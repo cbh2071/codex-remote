@@ -23,7 +23,16 @@ internal sealed record PairCode(Host Host, string Secret)
         var q = JsonNode.Parse(input) ?? throw new FormatException("配对码为空");
         if (q["v"]?.GetValue<int>() != 1 || !Guid.TryParse(q.Str("hostId"), out _))
             throw new FormatException("不是受支持的随行配对码");
-        var raw = q.Str("url");
+        var raw = Address(q.Str("url"));
+        var pin = q.Str("fingerprint"); var secret = q.Str("secret");
+        if (!Hex64(pin) || !Hex64(secret)) throw new FormatException("配对码不完整");
+        var now = DateTimeOffset.UtcNow;
+        if (!DateTimeOffset.TryParse(q.Str("expiresAt"), out var expiry) || expiry <= now || expiry > now.AddMinutes(6))
+            throw new FormatException("配对码已过期，或两台电脑的时钟不一致");
+        return new(new(q.Str("hostId"), q.Str("name"), raw, pin, ""), secret);
+    }
+    public static string Address(string raw)
+    {
         var match = System.Text.RegularExpressions.Regex.Match(raw, @"^https://([0-9.]+):([0-9]{1,5})$");
         if (!match.Success || !IPAddress.TryParse(match.Groups[1].Value, out var ip) ||
             ip.ToString() != match.Groups[1].Value || !int.TryParse(match.Groups[2].Value, out var port) || port is < 1 or > 65535)
@@ -32,12 +41,7 @@ internal sealed record PairCode(Host Host, string Secret)
         if (b.Length != 4 || !(b[0] == 10 || b[0] == 192 && b[1] == 168 ||
             b[0] == 172 && b[1] is >= 16 and <= 31 || b[0] == 100 && b[1] is >= 64 and <= 127))
             throw new FormatException("仅支持局域网和 Tailscale IPv4");
-        var pin = q.Str("fingerprint"); var secret = q.Str("secret");
-        if (!Hex64(pin) || !Hex64(secret)) throw new FormatException("配对码不完整");
-        var now = DateTimeOffset.UtcNow;
-        if (!DateTimeOffset.TryParse(q.Str("expiresAt"), out var expiry) || expiry <= now || expiry > now.AddMinutes(6))
-            throw new FormatException("配对码已过期，或两台电脑的时钟不一致");
-        return new(new(q.Str("hostId"), q.Str("name"), raw, pin, ""), secret);
+        return raw;
     }
     public static bool Hex64(string s) => s.Length == 64 && s.All(Uri.IsHexDigit);
 }

@@ -64,7 +64,7 @@ internal sealed partial class Workspace
                 ToolTip.SetTip(header, group.Key); return header;
             }
             var e = (Entry)item;
-            var name = new TextBlock { Text = e.Name, Margin = new Thickness(13,0,0,0), TextTrimming = TextTrimming.CharacterEllipsis, FontSize = 13,
+            var name = new TextBlock { Text = (unread.ContainsKey(e.Id) ? "● " : "") + e.Name, Margin = new Thickness(13,0,0,0), TextTrimming = TextTrimming.CharacterEllipsis, FontSize = 13,
                 VerticalAlignment = VerticalAlignment.Center };
             ToolTip.SetTip(name, e.Name); return name;
         });

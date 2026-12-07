@@ -100,7 +100,12 @@ internal sealed partial class Workspace
                     if (ready && creating) fresh = true;
                     Controls();
                 }
-                else if (type == "threadUpdated" && selected != "" && n["data"].Str("threadId") == selected && !coalesce.IsEnabled) coalesce.Start();
+                else if (type == "threadUpdated" && n["data"] is {} update)
+                {
+                    var id=update.Str("threadId");
+                    UpdateAttention(id,update.Str("status"),update.Str("turnId"));
+                    if (id == selected && !coalesce.IsEnabled) coalesce.Start();
+                }
                 if (n["sequence"]?.GetValue<long>() is long seq) cursor = type == "reset" ? seq : Math.Max(cursor, seq);
             }, ct);
         }
@@ -121,6 +126,7 @@ internal sealed partial class Workspace
             if (serial != readSerial || target.Selection != selectionVersion || target.Client != api || target.Instance != instance) return;
             if (snap.Str("threadId") != selected || snap.Str("instanceId") != instance) throw new IOException("会话身份不匹配。");
             view = snap; fresh = ready; Render(snap);
+            if(IsActive && unread.Remove(selected)) { Populate(); SaveNavigation(); }
             if (snap is JsonObject obj) WriteCache(selected,obj);
             note.Text = view.Rows("requests").Any() ? "有待处理的请求" : TextOnly ? "桌面文字模式 · 可发送后续消息" :
                 !Live ? "历史会话" : Active ? "正在运行 · 可发送引导或中断" : "就绪";

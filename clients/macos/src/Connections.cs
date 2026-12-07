@@ -1,4 +1,6 @@
 using System.Security.Cryptography;
+using System.Diagnostics;
+using Avalonia.Platform.Storage;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Layout;
@@ -17,7 +19,7 @@ internal sealed partial class Workspace
     void Attach(Saved? s)
     {
         SaveDrafts(); events?.Cancel(); retry.Stop(); coalesce.Stop(); api?.Dispose(); api = null;
-        ready = fresh = false; instance = ""; readSerial++; selectionVersion++; indexSerial++; cursor = 0; lastCatalog = null; noticed.Clear();
+        ready = fresh = false; instance = ""; readSerial++; selectionVersion++; indexSerial++; cursor = 0; lastCatalog = null; noticed.Clear(); unread.Clear();
         entries.Clear(); historyEntries.Clear(); projectNames.Clear(); collapsed.Clear(); catalogSignature = "";
         drafts.Clear(); draftImages.Clear(); pendingModel = null; draftProject = ""; draftTitle = "";
         selected = ""; creating = false; view = null; stored = null; cache = null; draft.Text = ""; UpdateImages();
@@ -30,6 +32,7 @@ internal sealed partial class Workspace
         draftProject = savedDrafts.Str("project"); draftTitle = savedDrafts.Str("title");
         RestoreImages(savedDrafts?["images"]);
         var nav = cache.Read("navigation");
+        if(nav?["unread"] is System.Text.Json.Nodes.JsonObject badges) foreach(var pair in badges) unread[pair.Key]=pair.Value?.ToString() ?? "";
         if (nav != null) { Catalog(nav); var id = nav.Str("selected"); if (Guid.TryParseExact(id, "D", out _)) Select(id, false); }
         api = new(s.Host, s.Host.PeerId == null ? null : network.Start());
         Controls();
@@ -64,8 +67,9 @@ internal sealed partial class Workspace
         {
             var choices = devices.Hosts.Select(h => new Choice(h.Host.HostId, h.Host.Name + (stored?.Host.HostId == h.Host.HostId ? " · 当前" : ""))).ToList();
             choices.Add(new("discover","查找我的 Tailscale 电脑"));
-            choices.Add(new("code","使用配对码"));
-            if (stored != null) { choices.Add(new("rename","重命名当前电脑")); choices.Add(new("remove","移除当前电脑")); }
+            choices.Add(new("code","粘贴配对码")); choices.Add(new("camera","扫描配对二维码")); choices.Add(new("qr","从图片读取配对码"));
+            if (stored != null) { choices.Add(new("rename","重命名当前电脑")); choices.Add(new("address","更改连接地址"));
+                choices.Add(new("follow",stored.Followed==false ? "关注当前电脑" : "取消关注当前电脑")); choices.Add(new("remove","移除当前电脑")); }
             var pick = await Choose("连接电脑", choices, selectedId: stored?.Host.HostId ?? "discover");
             if (pick == null) return;
             Saved? next;
@@ -84,7 +88,19 @@ internal sealed partial class Workspace
                 if (!await Dialog("重命名电脑", "", "保存", field) || string.IsNullOrWhiteSpace(field.Text)) return;
                 next = stored with { Host = stored.Host with { Name = field.Text.Trim() } };
             }
-            else if (pick.Id is "discover" or "code")
+            else if (pick.Id == "follow") next = stored! with { Followed = stored.Followed == false };
+            else if (pick.Id == "address")
+            {
+                var original=stored!.Host; var field=new TextBox {Text=original.Url};
+                if(!await Dialog("更改连接地址","输入 Windows 桥接显示的私网 HTTPS 地址。","验证并保存",field)) return;
+                var candidate=original with {Url=PairCode.Address(field.Text?.Trim() ?? "")};
+                if(candidate.PeerId!=null && !Tailnet.IsTailIp(new Uri(candidate.Url).Host)) candidate=candidate with {PeerId=null};
+                using var client=new Bridge(candidate,candidate.PeerId!=null ? network.Start() : null);
+                var status=await client.Request("status",ct:lifetime.Token);
+                if(status.Str("hostId")!=original.HostId) throw new IOException("目标电脑身份不匹配。");
+                next=stored with { Host=candidate };
+            }
+            else if (pick.Id is "discover" or "code" or "camera" or "qr")
             {
                 var known = devices.Hosts.Select(x => x.Host).ToList(); Host host;
                 if (pick.Id == "discover")
@@ -97,9 +113,16 @@ internal sealed partial class Workspace
                 }
                 else
                 {
-                    var field = new TextBox { Watermark = "粘贴 Windows 桥接的配对码", PasswordChar = '●' };
-                    if (!await Dialog("使用配对码","请在 Windows 桥接复制配对码，配对时在电脑确认。","配对",field)) return;
-                    var code = PairCode.Parse(field.Text ?? ""); field.Text = "";
+                    string? input;
+                    if(pick.Id=="code")
+                    {
+                        var field = new TextBox { Watermark = "粘贴 Windows 桥接的配对码", PasswordChar = '●' };
+                        if (!await Dialog("使用配对码","请在 Windows 桥接复制配对码，配对时在电脑确认。","配对",field)) return;
+                        input=field.Text; field.Text="";
+                    }
+                    else input=await ScanCode(pick.Id=="camera");
+                    if(input==null) return;
+                    var code = PairCode.Parse(input);
                     Tailnet.Trusted(code.Host, known);
                     host = await Bridge.Pair(code);
                 }
@@ -110,6 +133,22 @@ internal sealed partial class Workspace
         }
         finally { busy = false; Controls(); }
         if (changed) await Sync();
+    }
+    async Task<string?> ScanCode(bool camera)
+    {
+        var start=new ProcessStartInfo(Path.Combine(AppContext.BaseDirectory,"PairingQR")) { UseShellExecute=false, RedirectStandardOutput=true };
+        if(!camera)
+        {
+            var images=await StorageProvider.OpenFilePickerAsync(new(){Title="选择配对二维码",FileTypeFilter=[FilePickerFileTypes.ImageAll]});
+            if(images.FirstOrDefault()?.TryGetLocalPath() is not string path) return null; start.ArgumentList.Add(path);
+        }
+        using var reader=Process.Start(start) ?? throw new IOException("无法启动二维码识别。");
+        try
+        {
+            var result=await reader.StandardOutput.ReadToEndAsync(lifetime.Token); await reader.WaitForExitAsync(lifetime.Token);
+            return reader.ExitCode switch { 0=>result.Trim(), 2=>null, 3=>throw new IOException("无法访问摄像头，请检查相机权限，或选择二维码图片。"),
+                _=>throw new IOException("未识别到二维码。") };
+        } finally { if(!reader.HasExited) reader.Kill(); }
     }
     async Task<Peer?> Discover()
     {

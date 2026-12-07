@@ -16,7 +16,7 @@ internal sealed partial class Workspace
         try
         {
             var p=JsonNode.Parse(File.ReadAllText(SettingsFile));
-            manual.IsChecked=p.Flag("manual"); MonitorMode.IsChecked=p.Flag("monitor"); ThemeMode.SelectedIndex=Math.Clamp(p?["theme"]?.GetValue<int>() ?? 0,0,2);
+            manual.IsChecked=p.Flag("manual"); MonitorMode.IsChecked=p.Flag("monitor"); AttentionOnly.IsChecked=p.Flag("attention"); ThemeMode.SelectedIndex=Math.Clamp(p?["theme"]?.GetValue<int>() ?? 0,0,2);
         }
         catch (Exception ex) when (ex is IOException or System.Text.Json.JsonException) { note.Text="无法读取显示设置。"; }
     }
@@ -24,23 +24,28 @@ internal sealed partial class Workspace
     void SavePreferences()
     {
         Directory.CreateDirectory(Path.GetDirectoryName(SettingsFile)!);
-        var value=new JsonObject { ["manual"]=manual.IsChecked==true,["monitor"]=MonitorMode.IsChecked==true,["theme"]=ThemeMode.SelectedIndex };
+        var value=new JsonObject { ["manual"]=manual.IsChecked==true,["monitor"]=MonitorMode.IsChecked==true,["attention"]=AttentionOnly.IsChecked==true,["theme"]=ThemeMode.SelectedIndex };
         File.WriteAllText(SettingsFile+".tmp",value.ToJsonString()); File.Move(SettingsFile+".tmp",SettingsFile,true);
     }
     readonly Dictionary<string,string> noticed = new();
+    readonly Dictionary<string,string> unread = new();
+    static string StatusOf(JsonNode n) => n["status"] is JsonObject s ? s.Str("type") : n.Str("status");
     void NotifyCatalog(JsonNode catalog)
     {
-        foreach(var t in catalog.Rows("threads"))
-        {
-            var key=t.Str("id"); var status=t["status"] is JsonObject s ? s.Str("type") : t.Str("status");
+        foreach(var t in catalog.Rows("threads")) UpdateAttention(t.Str("id"),StatusOf(t),t.Str("latestTurnId"));
+    }
+    void UpdateAttention(string key,string status,string turn)
+    {
+            if(key=="" || status=="") return;
             var old=noticed.GetValueOrDefault(key); noticed[key]=status;
-            if (old==null || old==status || IsActive || MonitorMode.IsChecked!=true || !OperatingSystem.IsMacOS()) continue;
-            if (status!="needsInput" && !(old is "active" or "needsInput" && status is "completed" or "failed" or "interrupted")) continue;
+            if(old==null || old==status) return;
+            if (status!="needsInput" && !(old is "active" or "needsInput" && status is "completed" or "failed" or "interrupted")) return;
+            if (selected!=key || !IsActive) { unread[key]=turn; Populate(); SaveNavigation(); }
+            if(IsActive || MonitorMode.IsChecked!=true || !OperatingSystem.IsMacOS()) return;
             var info=new ProcessStartInfo("/usr/bin/osascript") { UseShellExecute=false };
             info.ArgumentList.Add("-e"); info.ArgumentList.Add(status=="needsInput" ?
                 "display notification \"有一个会话需要处理\" with title \"Codex 随行\"" : "display notification \"有一个任务已结束\" with title \"Codex 随行\"");
             using var p=Process.Start(info);
-        }
     }
     static readonly HttpClient releases = new() { Timeout=TimeSpan.FromMinutes(5), DefaultRequestHeaders={ { "User-Agent","Suixing-Mac-Controller" } } };
     internal static (Version Version,JsonNode Asset)? MacRelease(JsonNode row,string assetName)

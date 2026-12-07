@@ -1,7 +1,9 @@
 name: Build Mac client
 on:
   push:
+    branches: [main]
     tags: ['macos-v*']
+    paths: ['clients/macos/**', '.github/workflows/macos-controller.yml']
   pull_request:
     paths: ['clients/macos/**', '.github/workflows/macos-controller.yml']
   workflow_dispatch:
@@ -9,13 +11,18 @@ permissions:
   contents: read
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: ${{ matrix.runner }}
     defaults:
       run:
         working-directory: clients/macos
     strategy:
+      fail-fast: false
       matrix:
-        rid: [osx-arm64, osx-x64]
+        include:
+          - rid: osx-arm64
+            runner: macos-15
+          - rid: osx-x64
+            runner: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
@@ -40,10 +47,15 @@ jobs:
         with:
           name: workspace-ui
           path: ${{ runner.temp }}/workspace-ui/*.png
-      - run: python3 tools/package.py "${{ matrix.rid }}"
+      - name: Package Mac app
+        run: |
+          set -o pipefail
+          python3 tools/package.py "${{ matrix.rid }}" 2>&1 | tee "$RUNNER_TEMP/package.log" || {
+            tail -28 "$RUNNER_TEMP/package.log" | while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          }
       - name: Smoke test the packaged embedded node
-        if: matrix.rid == 'osx-arm64'
-        run: dist/osx-arm64/Suixing.app/Contents/MacOS/Suixing --tailnet-check
+        run: dist/${{ matrix.rid }}/Suixing.app/Contents/MacOS/Suixing --tailnet-check
       - uses: actions/upload-artifact@v4
         with:
           name: Suixing-${{ matrix.rid }}

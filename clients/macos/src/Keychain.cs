@@ -4,7 +4,7 @@ using System.Text.Json;
 
 namespace Suixing;
 
-internal sealed record Saved(Host Host, string? Pending, string? CacheKey = null);
+internal sealed record Saved(Host Host, string? Pending, string? CacheKey = null, bool? Followed = null);
 internal sealed record Devices(string? Active, List<Saved> Hosts)
 {
     public static Devices Decode(byte[] bytes)

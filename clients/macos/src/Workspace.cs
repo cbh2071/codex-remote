@@ -40,7 +40,7 @@ internal sealed partial class Workspace : Window
     readonly DispatcherTimer saveTimer = new() { Interval = TimeSpan.FromMilliseconds(450) };
     readonly DispatcherTimer idle = new() { Interval = TimeSpan.FromSeconds(30) };
     bool loaded, suspended;
-    record Entry(string Id, string Name, string Project) { public override string ToString() => Name; }
+    record Entry(string Id, string Name, string Project,string Status="",string LastTurn="") { public override string ToString() => Name; }
     record ProjectRow(string Key, string Title, bool Closed);
     readonly HashSet<string> collapsed = new(StringComparer.OrdinalIgnoreCase);
     static TextBlock Label(string s, double size = 14) => new() { Text = s, FontSize = size, TextWrapping = TextWrapping.Wrap };
@@ -173,7 +173,8 @@ internal sealed partial class Workspace : Window
     {
         rebuilding = true;
         try {
-            var list = entries.Where(e => (e.Name + " " + e.Project).Contains(filter.Text ?? "", StringComparison.OrdinalIgnoreCase)).ToList();
+            var list = entries.Where(e => (AttentionOnly.IsChecked!=true || e.Status is "active" or "needsInput") &&
+                (e.Name + " " + e.Project).Contains(filter.Text ?? "", StringComparison.OrdinalIgnoreCase)).ToList();
             var items = new List<object>();
             foreach (var group in list.GroupBy(e => e.Project.TrimEnd('\\', '/'), StringComparer.OrdinalIgnoreCase))
             {
@@ -188,12 +189,13 @@ internal sealed partial class Workspace : Window
     }
     JsonNode? lastCatalog;
     Entry AsEntry(JsonNode t) => new(t.Str("id"),t.Str("title") is { Length:>0 } name ? name : "未命名会话",
-        projectNames.GetValueOrDefault(t.Str("projectId")) ?? t.Str("cwd"));
+        projectNames.GetValueOrDefault(t.Str("projectId")) ?? t.Str("cwd"),StatusOf(t),t.Str("latestTurnId"));
     void SaveNavigation()
     {
         if (cache == null) return;
         WriteCache("navigation",new() { ["selected"] = selected, ["threads"] = new JsonArray(entries.Take(200).Select(e =>
-            (JsonNode)new JsonObject { ["id"] = e.Id, ["title"] = e.Name, ["cwd"] = e.Project }).ToArray()) });
+            (JsonNode)new JsonObject { ["id"] = e.Id, ["title"] = e.Name, ["cwd"] = e.Project,["status"]=e.Status,["latestTurnId"]=e.LastTurn }).ToArray()),
+            ["unread"]=System.Text.Json.JsonSerializer.SerializeToNode(unread) });
     }
     void Catalog(JsonNode n)
     {
@@ -201,7 +203,7 @@ internal sealed partial class Workspace : Window
         var list = n.Rows("threads").Where(t => Guid.TryParse(t.Str("id"), out _))
             .Select(AsEntry).Select(e => historyEntries.TryGetValue(e.Id,out var indexed) && indexed.Project != "" ?
                 e with { Project = indexed.Project } : e).Concat(historyEntries.Values).DistinctBy(e => e.Id).ToList();
-        var signature = string.Join("\n", list.Select(e => e.Id + e.Name + e.Project));
+        var signature = string.Join("\n", list.Select(e => e.Id + e.Name + e.Project + e.Status + unread.ContainsKey(e.Id)));
         if (signature == catalogSignature) return;
         entries = list; catalogSignature = signature; Populate(); SaveNavigation();
     }

@@ -20,6 +20,8 @@ internal sealed partial class Workspace
         FilesAction.Click += async (_,_) => await Do(Browse);
         ImageAction.Click += async (_,_) => await Do(AddImages);
         UpdateAction.Click += async (_,_) => await Do(UpdateMac);
+        OverviewAction.Click += async (_,_) => await Do(Overview);
+        AttentionOnly.IsCheckedChanged += (_,_) => { Populate(); if(loaded) SavePreferences(); };
         ThemeMode.SelectionChanged += (_,_) => { ApplyTheme(); if (loaded) SavePreferences(); };
         MonitorMode.IsCheckedChanged += (_,_) => { if (loaded) SavePreferences(); };
     }
